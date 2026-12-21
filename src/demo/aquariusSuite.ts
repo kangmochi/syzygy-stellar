@@ -11,6 +11,9 @@ export interface AquariusRouterLike {
   withdraw(args: { share_amount: bigint }): Promise<bigint[]>;
   claim(args: { user: string }): Promise<bigint>;
   fill_liquidity(args: { desired_amounts: bigint[] }): Promise<bigint>;
+  config_pool_rewards(args: { pool: string; tps: bigint }): Promise<void>;
+  distribute_outstanding_reward(args: { pool: string }): Promise<bigint>;
+  pool_gauge_schedule_reward(args: { pool: string; amount: bigint }): Promise<bigint>;
   get_pools(): Promise<string[]>;
   estimate_swap(args: { amount: bigint }): Promise<bigint>;
 }
@@ -47,6 +50,15 @@ export function createLocalAquariusStub(): AquariusRouterLike {
     },
     async fill_liquidity({ desired_amounts }) {
       return desired_amounts.reduce((acc, v) => acc + v, 0n);
+    },
+    async config_pool_rewards() {
+      return undefined;
+    },
+    async distribute_outstanding_reward() {
+      return 12_500n;
+    },
+    async pool_gauge_schedule_reward({ amount }) {
+      return amount;
     },
     async get_pools() {
       return ['POOL_XLM_USDC', 'POOL_AQUA_XLM'];
@@ -129,7 +141,35 @@ export async function executeAquariusFullDemoSuite(
     assert.equal(filled, 500n);
   });
 
-  await runCase('get_pools', 'lists registered pools', 61, async () => {
+  await runCase('config_pool_rewards', 'configures pool reward emission rate', 61, async () => {
+    const res = await client.config_pool_rewards({ pool: 'POOL_XLM_USDC', tps: 100n });
+    assert.equal(res, undefined);
+  });
+
+  await runCase(
+    'distribute_outstanding_reward',
+    'distributes outstanding pool rewards',
+    66,
+    async () => {
+      const distributed = await client.distribute_outstanding_reward({ pool: 'POOL_XLM_USDC' });
+      assert.equal(distributed, 12_500n);
+    },
+  );
+
+  await runCase(
+    'pool_gauge_schedule_reward',
+    'schedules gauge reward distribution',
+    71,
+    async () => {
+      const scheduled = await client.pool_gauge_schedule_reward({
+        pool: 'POOL_XLM_USDC',
+        amount: 5_000n,
+      });
+      assert.equal(scheduled, 5_000n);
+    },
+  );
+
+  await runCase('get_pools', 'lists registered pools', 76, async () => {
     const pools = await client.get_pools();
     assert.ok(pools.length > 0);
   });

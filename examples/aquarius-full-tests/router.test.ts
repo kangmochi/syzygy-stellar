@@ -29,6 +29,9 @@ export async function runFullAquariusTests(
   await routerClient.withdraw({ share_amount: 50n });
   await routerClient.claim({ user: 'GUSER' });
   await routerClient.fill_liquidity({ desired_amounts: [250n, 250n] });
+  await routerClient.config_pool_rewards({ pool: 'POOL_XLM_USDC', tps: 100n });
+  await routerClient.distribute_outstanding_reward({ pool: 'POOL_XLM_USDC' });
+  await routerClient.pool_gauge_schedule_reward({ pool: 'POOL_XLM_USDC', amount: 5_000n });
   await routerClient.get_pools();
   await routerClient.estimate_swap({ amount: 1_000n });
 
