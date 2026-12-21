@@ -35,7 +35,8 @@ jobs:
         run: npm test
 
       - name: Verify npm pack includes dist/
-        run: npm pack --dry-run | grep -q "dist/cli.js"
+        run: |
+          npm pack --dry-run --json | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); if (!d[0].files.some(f => f.path === 'dist/cli.js')) process.exit(1); console.log('Pack verified:', d[0].files.length, 'files');"
 
   live-mainnet-smoke:
     name: Live Mainnet Demo & SARIF Verification
