@@ -100,7 +100,7 @@ await recorder.writeManifest('.syzygy/runtime-manifest.json');
 
 ---
 
-## Architecture & Honesty Guardrails
+## Architecture & Scope
 
 ```text
 src/
@@ -117,10 +117,10 @@ src/
 └── cli.ts                       # Commander CLI: doctor | scan | check | demo
 ```
 
-**Design Guardrails:**
-- **Honest discovery scope:** Event-anchored scans explicitly report `coverageStatus: "PARTIAL_EVENT_ANCHORED"` because invocations that emit no matching contract event are not returned by `getEvents`. Use `--tx <hash>` for complete inspection of silent transactions (`COMPLETE_FOR_TX_INPUT`).
-- **Honest static analysis:** Dynamic invocations are never falsely marked covered; they are surfaced in `dynamicCallWarnings` with a prompt to use `--manifest`.
-- **Zero mock data, zero AI/LLM hallucinations:** Every function count, spec byte size, and evidence transaction hash comes straight from live Stellar Soroban RPC and local AST/manifest parsing.
+**Scope & Guarantees:**
+- **Explicit discovery scope:** Event-anchored scans report `coverageStatus: "PARTIAL_EVENT_ANCHORED"` because invocations that emit no matching contract event are not returned by `getEvents`. Use `--tx <hash>` for complete inspection of silent transactions (`COMPLETE_FOR_TX_INPUT`).
+- **Explicit static analysis:** Dynamic invocations are never falsely marked covered; they are surfaced in `dynamicCallWarnings` with a prompt to use `--manifest`.
+- **Zero mock data:** Every function count, spec byte size, and evidence transaction hash comes straight from live Stellar Soroban RPC and local AST/manifest parsing.
 
 ---
 

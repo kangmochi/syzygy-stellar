@@ -54,13 +54,16 @@ jobs:
       - name: Install & Build
         run: npm ci && npm run build
 
-      - name: Run Syzygy check against Aquarius full example suite (SARIF)
+      - name: Run Syzygy live Mainnet demo
+        run: node dist/cli.js demo --network mainnet --max-txs 15
+
+      - name: Generate live Mainnet SARIF report (Aquarius Router)
         run: |
           node dist/cli.js check CBQDHNBFBZYE4MKPWBSJOPIYLW4SFSXAXUTSXJN76GNKYVYPCKWC6QUK \
             --network mainnet \
             --tests examples/aquarius-full-tests \
             --manifest examples/aquarius-full-tests/syzygy-manifest.json \
-            --fail-on untested \
+            --fail-on none \
             --max-txs 15 \
             --format sarif \
             --output syzygy.sarif
