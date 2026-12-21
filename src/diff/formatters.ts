@@ -315,7 +315,7 @@ function formatSarif(report: CheckReport): string {
           driver: {
             name: 'syzygy',
             version: '0.1.0',
-            informationUri: 'https://github.com/syzygy-stellar/syzygy',
+            informationUri: 'https://github.com/kangmochi/syzygy-stellar',
             rules: [
               {
                 id: 'SYZYGY_UNTESTED_FUNCTION',
@@ -328,7 +328,7 @@ function formatSarif(report: CheckReport): string {
                     'A function observed in live Soroban network traffic has no ' +
                     'corresponding coverage in the local TypeScript test suite.',
                 },
-                helpUri: 'https://github.com/syzygy-stellar/syzygy#coverage-gating',
+                helpUri: 'https://github.com/kangmochi/syzygy-stellar#cli-usage',
                 defaultConfiguration: { level: 'warning' },
               },
             ],
