@@ -10,6 +10,7 @@ import { readRuntimeManifest } from './runtimeManifest.js';
 
 const SCANNABLE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
 const IGNORED_DIRS = new Set(['node_modules', 'dist', 'build', 'out', 'coverage', '.git']);
+const MAX_TEST_FILE_BYTES = 5 * 1024 * 1024; // 5 MB cap per source file
 
 const NON_CONTRACT_METHODS = new Set([
   // Vitest / Jest matchers
@@ -26,9 +27,8 @@ const NON_CONTRACT_METHODS = new Set([
   'equal', 'eql', 'deep', 'include', 'contain', 'match', 'throw', 'eq',
   // Console
   'log', 'warn', 'error', 'info', 'debug', 'trace', 'table', 'dir', 'assert',
-  // Stellar / Soroban SDK & Syzygy helpers (never contract entrypoints)
-  'simulate', 'signAndSend', 'signAuthEntries', 'sign', 'send', 'assemble',
-  'toXDR', 'toXdr', 'fromXDR', 'fromXdr', 'built', 'result',
+  // Unambiguous Stellar SDK / Syzygy serialization helpers
+  'signAndSend', 'signAuthEntries', 'toXDR', 'toXdr', 'fromXDR', 'fromXdr',
   'needsNonInvokerSigningBy', 'toScVal', 'toScAddress', 'addOperation',
   'writeManifest', 'record',
   // Array.prototype
@@ -61,6 +61,12 @@ const NON_CONTRACT_METHODS = new Set([
   'has', 'get', 'set', 'delete', 'add', 'readFile', 'writeFile',
 ]);
 
+/** Receiver-aware exclusion for transaction lifecycle helpers (`tx.simulate()`, `tx.sign()`, `tx.send()`). */
+const TX_HELPER_RECEIVERS = new Set([
+  'tx', 'assembled', 'assembledTx', 'transaction', 'signedTx', 'builtTx',
+]);
+const TX_HELPER_METHODS = new Set(['simulate', 'sign', 'send', 'assemble', 'built', 'result']);
+
 const TEST_FRAMEWORK_RECEIVERS = new Set([
   'expect', 'describe', 'it', 'test', 'beforeAll', 'beforeEach',
   'afterAll', 'afterEach', 'vi', 'jest', 'assert', 'should', 'chai',
@@ -74,7 +80,7 @@ const SKIPPABLE_TEST_ROOTS = new Set(['it', 'test', 'describe']);
 
 const INVOKE_CALLEE_NAMES = new Set([
   'invoke', 'call', 'callFunction', 'callContract', 'invokeContract',
-  'invokeFunction',
+  'invokeFunction', 'InvokeContractArgs', 'submitInvoke',
 ]);
 
 const FUNCTION_NAME_PROPERTY_KEYS = new Set([
@@ -125,7 +131,11 @@ function isStringLiteralLike(node: ts.Node): node is ts.StringLiteralLike {
 
 function isSkippedTestCall(node: ts.CallExpression): boolean {
   const expr = node.expression;
+
+  // xit(...), xtest(...), xdescribe(...)
   if (ts.isIdentifier(expr) && SKIPPED_TEST_CALLS.has(expr.text)) return true;
+
+  // it.skip(...), test.skip(...), describe.skip(...), it.todo(...)
   if (ts.isPropertyAccessExpression(expr)) {
     const prop = expr.name.text;
     if (
@@ -136,14 +146,55 @@ function isSkippedTestCall(node: ts.CallExpression): boolean {
       return true;
     }
   }
+
+  // it['skip'](...), describe['skip'](...)
+  if (ts.isElementAccessExpression(expr)) {
+    const arg = expr.argumentExpression;
+    if (
+      isStringLiteralLike(arg) &&
+      (arg.text === 'skip' || arg.text === 'todo') &&
+      ts.isIdentifier(expr.expression) &&
+      SKIPPABLE_TEST_ROOTS.has(expr.expression.text)
+    ) {
+      return true;
+    }
+  }
+
+  // it.skipIf(true)(...), test.skipIf(true)(...), describe.skipIf(true)(...)
+  if (ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression)) {
+    const method = expr.expression.name.text;
+    const root = expr.expression.expression;
+    if (
+      ts.isIdentifier(root) &&
+      SKIPPABLE_TEST_ROOTS.has(root.text) &&
+      ((method === 'skipIf' && expr.arguments[0]?.kind === ts.SyntaxKind.TrueKeyword) ||
+        (method === 'runIf' && expr.arguments[0]?.kind === ts.SyntaxKind.FalseKeyword))
+    ) {
+      return true;
+    }
+  }
+
   return false;
 }
 
-function isInsideCallOrNewArgument(node: ts.PropertyAssignment): boolean {
+function getCalleeName(callee: ts.Expression): string | undefined {
+  if (ts.isIdentifier(callee)) return callee.text;
+  if (ts.isPropertyAccessExpression(callee)) return callee.name.text;
+  return undefined;
+}
+
+/**
+ * Only treats `{ functionName: '...' }` as an invocation when passed directly
+ * to a recognized Soroban invoke/XDR helper or constructor — never inside
+ * `expect(...).toEqual({ functionName: 'swap' })` or arbitrary config calls.
+ */
+function isInsideInvokeCallOrNewArgument(node: ts.PropertyAssignment): boolean {
   const parentObj = node.parent;
   if (!ts.isObjectLiteralExpression(parentObj)) return false;
   const container = parentObj.parent;
-  return ts.isCallExpression(container) || ts.isNewExpression(container);
+  if (!ts.isCallExpression(container) && !ts.isNewExpression(container)) return false;
+  const calleeName = getCalleeName(container.expression);
+  return calleeName !== undefined && INVOKE_CALLEE_NAMES.has(calleeName);
 }
 
 function addStaticCall(
@@ -202,7 +253,10 @@ function handleCallExpression(
   if (ts.isPropertyAccessExpression(expr)) {
     const methodName = expr.name.text;
     const receiver = expr.expression;
-    if (ts.isIdentifier(receiver) && TEST_FRAMEWORK_RECEIVERS.has(receiver.text)) return;
+    if (ts.isIdentifier(receiver)) {
+      if (TEST_FRAMEWORK_RECEIVERS.has(receiver.text)) return;
+      if (TX_HELPER_RECEIVERS.has(receiver.text) && TX_HELPER_METHODS.has(methodName)) return;
+    }
 
     if (INVOKE_CALLEE_NAMES.has(methodName)) {
       const firstArg = node.arguments[0];
@@ -236,8 +290,7 @@ function handlePropertyAssignment(
   filePath: string,
   acc: ScanAccumulator,
 ): void {
-  // Only treat `{ functionName: '...' }` as an invocation when passed to a call or constructor
-  if (!isInsideCallOrNewArgument(node)) return;
+  if (!isInsideInvokeCallOrNewArgument(node)) return;
 
   const name = node.name;
   let keyText: string | undefined;
@@ -263,15 +316,21 @@ function visitNode(
   filePath: string,
   acc: ScanAccumulator,
 ): void {
-  // Skip unreachable dead branches (`if (false) { ... }`)
+  // Skip unreachable dead branches (`if (false)`, `while (false)`, `for (; false; )`)
   if (ts.isIfStatement(node) && node.expression.kind === ts.SyntaxKind.FalseKeyword) {
     if (node.elseStatement !== undefined) {
       visitNode(node.elseStatement, sourceFile, filePath, acc);
     }
     return;
   }
+  if (ts.isWhileStatement(node) && node.expression.kind === ts.SyntaxKind.FalseKeyword) {
+    return;
+  }
+  if (ts.isForStatement(node) && node.condition?.kind === ts.SyntaxKind.FalseKeyword) {
+    return;
+  }
 
-  // Skip disabled tests (`it.skip`, `test.skip`, `describe.skip`, `xit`, `xtest`, `xdescribe`)
+  // Skip disabled tests (`it.skip`, `it['skip']`, `it.skipIf(true)`, `xit`, etc.)
   if (ts.isCallExpression(node) && isSkippedTestCall(node)) {
     return;
   }
@@ -295,13 +354,18 @@ function scriptKindFor(filePath: string): ts.ScriptKind {
 /**
  * Statically scans a test directory for contract function invocations and
  * merges the result with an optional runtime manifest.
- * Fails closed if an explicitly supplied `--manifest` is malformed/unreadable
- * or if an explicitly supplied `--tests` path does not exist.
+ * Uses null-prototype maps for prototype-chain safety (`constructor`, `__proto__`, etc.).
  */
 export async function analyzeTests(options: AnalyzeOptions): Promise<TestAnalysisReport> {
   const warnings: string[] = [];
-  const coveredByRuntime: Record<string, TestReference[]> = {};
-  const coveredByStaticAst: Record<string, TestReference[]> = {};
+  const coveredByRuntime: Record<string, TestReference[]> = Object.create(null) as Record<
+    string,
+    TestReference[]
+  >;
+  const coveredByStaticAst: Record<string, TestReference[]> = Object.create(null) as Record<
+    string,
+    TestReference[]
+  >;
   const dynamicCalls: DynamicCallEntry[] = [];
   let filesScanned = 0;
 
@@ -331,6 +395,14 @@ export async function analyzeTests(options: AnalyzeOptions): Promise<TestAnalysi
     }
 
     for (const filePath of files) {
+      const info = await stat(filePath);
+      if (info.size > MAX_TEST_FILE_BYTES) {
+        warnings.push(
+          `Skipped oversized test file ${filePath} (${info.size} bytes > ${MAX_TEST_FILE_BYTES} bytes).`,
+        );
+        continue;
+      }
+
       const content = await readFile(filePath, 'utf8');
       const sourceFile = ts.createSourceFile(
         filePath,
@@ -345,9 +417,9 @@ export async function analyzeTests(options: AnalyzeOptions): Promise<TestAnalysi
       filesScanned++;
 
       for (const [fn, refs] of acc.staticCalls) {
-        if (coveredByRuntime[fn] !== undefined) continue;
-        const existing = coveredByStaticAst[fn];
-        if (existing) {
+        if (Object.hasOwn(coveredByRuntime, fn)) continue;
+        const existing = Object.hasOwn(coveredByStaticAst, fn) ? coveredByStaticAst[fn] : undefined;
+        if (existing !== undefined) {
           existing.push(...refs);
         } else {
           coveredByStaticAst[fn] = refs;

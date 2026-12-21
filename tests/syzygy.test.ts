@@ -294,18 +294,29 @@ async function run() {
     }
   });
 
-  it('ignores comments, dead if(false), it.skip, standalone config objects, recorder.record(), and SDK helpers', async () => {
+  it('ignores comments, dead if(false)/while(false), it.skip/skipIf/bracket-skip, expect/foo object props, recorder.record(), and tx helpers while allowing client.send()', async () => {
     const testsDir = await writeTestFile(
       'adversarial.test.ts',
       `
 // await client.commented_fn();
 const cfg = { functionName: 'config_only' };
+expect(result).toEqual({ functionName: 'expect_prop_only' });
+foo({ functionName: 'arbitrary_prop_only' });
 recorder.record('recorded_only', { testFile: 'a.ts', testName: 'x' });
 if (false) {
   await client.dead_branch();
 }
+while (false) {
+  await client.while_false_fn();
+}
 it.skip('skipped', async () => {
   await client.skipped_fn();
+});
+it['skip']('bracket skipped', async () => {
+  await client.bracket_skipped_fn();
+});
+it.skipIf(true)('skipIf skipped', async () => {
+  await client.skip_if_fn();
 });
 describe.skip('skipped block', () => {
   it('inner', async () => {
@@ -314,11 +325,49 @@ describe.skip('skipped block', () => {
 });
 await tx.simulate();
 await tx.signAndSend();
+await client.send({ to: 'G1', amount: 1n });
 `,
     );
 
     const report = await analyzeTests({ testsDir });
-    expect(Object.keys(report.coveredByStaticAst)).toEqual([]);
+    expect(Object.keys(report.coveredByStaticAst)).toEqual(['send']);
+  });
+
+  it('prevents prototype-chain bypass for constructor, hasOwnProperty, and __proto__', async () => {
+    const protoScan = makeScanReport({
+      observedFunctions: [
+        { name: 'constructor', observedCalls: 10, directCalls: 10, subCalls: 0, sampleTxs: [] },
+        { name: 'hasOwnProperty', observedCalls: 5, directCalls: 5, subCalls: 0, sampleTxs: [] },
+        { name: 'toString', observedCalls: 2, directCalls: 2, subCalls: 0, sampleTxs: [] },
+      ],
+    });
+
+    // Even with standard plain `{}` maps passed to computeCoverageCheck, prototype keys must remain UNTESTED
+    const report = computeCoverageCheck(protoScan, makeAnalysis(), {
+      failOn: 'untested-runtime',
+    });
+    expect(report.ciPassed).toBe(false);
+    expect(report.exitCode).toBe(1);
+    expect(report.rows.every((r) => r.status === 'UNTESTED')).toBe(true);
+
+    // Manifest with __proto__ / constructor keys must not throw TypeError or pollute Object.prototype
+    const manifestPath = join(workDir, 'proto-manifest.json');
+    await writeFile(
+      manifestPath,
+      JSON.stringify({
+        schemaVersion: '1.0.0',
+        generatedAt: '2026-12-21T00:00:00.000Z',
+        entries: [
+          { functionName: '__proto__', testFile: 'a.test.ts', testName: 't1', line: 1 },
+          { functionName: 'constructor', testFile: 'a.test.ts', testName: 't2', line: 2 },
+        ],
+      }),
+      'utf8',
+    );
+    const parsed = await readRuntimeManifest(manifestPath);
+    expect(Object.getPrototypeOf(parsed)).toBeNull();
+    expect(parsed['constructor']).toHaveLength(1);
+    expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
   });
 
   it('flags dynamic invocations in dynamicCalls and never marks them covered', async () => {

@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type {
   RuntimeManifest,
@@ -7,6 +7,7 @@ import type {
 } from '../types.js';
 
 const SUPPORTED_SCHEMA_VERSION = '1.0.0';
+const MAX_MANIFEST_BYTES = 10 * 1024 * 1024; // 10 MB cap
 
 export interface RecordCallOptions {
   contractId?: string;
@@ -68,10 +69,9 @@ export class RuntimeCoverageRecorder {
 }
 
 /**
- * Reads and validates a runtime coverage manifest, returning a deduplicated
- * map of function name -> test references. When `contractId` is provided,
- * entries carrying a different (non-empty) contractId are filtered out;
- * entries with no contractId are included.
+ * Reads and validates a runtime coverage manifest, returning a null-prototype
+ * deduplicated map of function name -> test references (safe against
+ * `__proto__` / `constructor` / `hasOwnProperty` keys).
  */
 export async function readRuntimeManifest(
   manifestPath: string,
@@ -79,6 +79,10 @@ export async function readRuntimeManifest(
 ): Promise<Record<string, TestReference[]>> {
   let raw: string;
   try {
+    const info = await stat(manifestPath);
+    if (info.size > MAX_MANIFEST_BYTES) {
+      throw new Error(`Manifest exceeds maximum allowed size (${MAX_MANIFEST_BYTES} bytes).`);
+    }
     raw = await readFile(manifestPath, 'utf8');
   } catch (err) {
     throw new Error(
@@ -112,7 +116,10 @@ export async function readRuntimeManifest(
     throw new Error(`Runtime manifest at ${manifestPath} must contain an "entries" array.`);
   }
 
-  const result: Record<string, TestReference[]> = {};
+  const result: Record<string, TestReference[]> = Object.create(null) as Record<
+    string,
+    TestReference[]
+  >;
 
   for (const [index, entry] of manifest.entries.entries()) {
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
@@ -151,7 +158,11 @@ export async function readRuntimeManifest(
     const snippet = typeof e.testName === 'string' ? e.testName : undefined;
     if (snippet !== undefined) ref.snippet = snippet;
 
-    const list = (result[e.functionName] ??= []);
+    let list = Object.hasOwn(result, e.functionName) ? result[e.functionName] : undefined;
+    if (list === undefined) {
+      list = [];
+      result[e.functionName] = list;
+    }
     const duplicate = list.some(
       (existing) =>
         existing.filePath === ref.filePath &&

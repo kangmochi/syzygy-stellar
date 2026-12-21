@@ -88,6 +88,29 @@ describe('Module A — RPC client failover & 429 retry', () => {
     expect(() => new SyzygyRpcClient('mainnet', 'ftp://example.com')).toThrow(TypeError);
     expect(() => new SyzygyRpcClient('mainnet', 'https://user:pass@example.com')).toThrow(TypeError);
   });
+
+  it('redacts query-string API keys from endpoints and error messages and disables redirects', async () => {
+    let capturedRedirect: RequestRedirect | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      capturedRedirect = init?.redirect;
+      return new Response('unauthorized', { status: 401 });
+    });
+
+    const client = new SyzygyRpcClient(
+      'mainnet',
+      'https://rpc.example.com/soroban?api_key=TOPSECRET_TOKEN_999#frag',
+    );
+    expect(client.getActiveEndpoint()).toBe('https://rpc.example.com/soroban?[REDACTED]');
+    expect(client.getActiveEndpoint()).not.toContain('TOPSECRET_TOKEN_999');
+
+    await expect(client.getHealth()).rejects.toThrow(/https:\/\/rpc\.example\.com\/soroban\?\[REDACTED\]/);
+    try {
+      await client.getHealth();
+    } catch (err) {
+      expect(String(err)).not.toContain('TOPSECRET_TOKEN_999');
+    }
+    expect(capturedRedirect).toBe('error');
+  });
 });
 
 describe('Module A — Envelope & Diagnostic Parsing (including tx_fee_bump)', () => {

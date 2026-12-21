@@ -10,6 +10,8 @@ const MAINNET_ENDPOINTS = [
 const TESTNET_ENDPOINT = 'https://soroban-testnet.stellar.org';
 const REQUEST_TIMEOUT_MS = 12_000;
 const MAX_RATE_LIMIT_ATTEMPTS = 4;
+const MAX_RESPONSE_BYTES = 20 * 1024 * 1024; // 20 MB cap against oversized RPC payloads
+const MAX_ERROR_BODY_CHARS = 200;
 
 export interface RpcHealthResponse {
   status: string;
@@ -127,6 +129,25 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * Redacts query parameters, fragments, and userinfo from an RPC URL
+ * before logging, returning in reports, or interpolating into errors.
+ */
+export function redactRpcUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.username = '';
+    parsed.password = '';
+    const hasQuery = parsed.search.length > 0;
+    parsed.search = '';
+    parsed.hash = '';
+    const base = parsed.toString().replace(/\/$/, '');
+    return hasQuery ? `${base}?[REDACTED]` : base;
+  } catch {
+    return '[INVALID_RPC_URL]';
+  }
+}
+
 function parseRetryAfter(value: string | null): number | undefined {
   if (!value) return undefined;
   const seconds = Number(value);
@@ -157,8 +178,10 @@ export class SyzygyRpcClient {
     this.endpoints = rpcUrl ? [rpcUrl] : network === 'mainnet' ? [...MAINNET_ENDPOINTS] : [TESTNET_ENDPOINT];
   }
 
+  /** Returns the active RPC endpoint with query/fragment secrets redacted. */
   getActiveEndpoint(): string {
-    return this.endpoints[this.activeIndex] ?? this.endpoints[0] ?? TESTNET_ENDPOINT;
+    const raw = this.endpoints[this.activeIndex] ?? this.endpoints[0] ?? TESTNET_ENDPOINT;
+    return redactRpcUrl(raw);
   }
 
   async getHealth(): Promise<RpcHealthInfo> {
@@ -262,6 +285,7 @@ export class SyzygyRpcClient {
 
   private async post<T>(endpoint: string, method: string, params: unknown): Promise<T> {
     const id = this.requestId++;
+    const safeEndpoint = redactRpcUrl(endpoint);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
@@ -270,22 +294,48 @@ export class SyzygyRpcClient {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+        redirect: 'error',
         signal: controller.signal,
       });
 
+      const contentLengthHeader = response.headers.get('content-length');
+      if (contentLengthHeader !== null) {
+        const declaredBytes = Number.parseInt(contentLengthHeader, 10);
+        if (Number.isFinite(declaredBytes) && declaredBytes > MAX_RESPONSE_BYTES) {
+          throw new RpcHttpError(
+            `RPC response from ${safeEndpoint} exceeded maximum size (${MAX_RESPONSE_BYTES} bytes)`,
+            0,
+            false,
+          );
+        }
+      }
+
       if (!response.ok) {
-        const body = await response.text().catch(() => '');
+        const rawBody = await response.text().catch(() => '');
+        const trimmedBody =
+          rawBody.length > MAX_ERROR_BODY_CHARS
+            ? `${rawBody.slice(0, MAX_ERROR_BODY_CHARS)}…`
+            : rawBody;
         throw new RpcHttpError(
-          `HTTP ${response.status} from ${endpoint}${body ? `: ${body}` : ''}`,
+          `HTTP ${response.status} from ${safeEndpoint}${trimmedBody ? `: ${trimmedBody}` : ''}`,
           response.status,
           response.status === 429 || response.status >= 500,
           parseRetryAfter(response.headers.get('retry-after')),
         );
       }
 
-      const payload = (await response.json()) as JsonRpcResponse<T>;
+      const rawText = await response.text();
+      if (Buffer.byteLength(rawText, 'utf8') > MAX_RESPONSE_BYTES) {
+        throw new RpcHttpError(
+          `RPC response from ${safeEndpoint} exceeded maximum size (${MAX_RESPONSE_BYTES} bytes)`,
+          0,
+          false,
+        );
+      }
+
+      const payload = JSON.parse(rawText) as JsonRpcResponse<T>;
       if (payload.jsonrpc !== '2.0' || payload.id !== id) {
-        throw new RpcHttpError(`Invalid JSON-RPC response from ${endpoint}`, 0, true);
+        throw new RpcHttpError(`Invalid JSON-RPC response from ${safeEndpoint}`, 0, true);
       }
       if ('error' in payload) {
         throw new RpcHttpError(
@@ -298,9 +348,9 @@ export class SyzygyRpcClient {
     } catch (error) {
       if (error instanceof RpcHttpError) throw error;
       if (error instanceof Error && error.name === 'AbortError') {
-        throw new RpcHttpError(`Request to ${endpoint} timed out after ${REQUEST_TIMEOUT_MS}ms`, 0, true);
+        throw new RpcHttpError(`Request to ${safeEndpoint} timed out after ${REQUEST_TIMEOUT_MS}ms`, 0, true);
       }
-      throw new RpcHttpError(`Request to ${endpoint} failed: ${errorMessage(error)}`, 0, true);
+      throw new RpcHttpError(`Request to ${safeEndpoint} failed: ${errorMessage(error)}`, 0, true);
     } finally {
       clearTimeout(timeout);
     }

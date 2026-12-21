@@ -18,15 +18,24 @@ function isCovered(status: TestMatchStatus): boolean {
   return COVERED_STATUSES.has(status);
 }
 
+function getOwnRefs(
+  map: Record<string, TestReference[]>,
+  functionName: string,
+): TestReference[] | undefined {
+  if (!Object.hasOwn(map, functionName)) return undefined;
+  const value = map[functionName];
+  return Array.isArray(value) ? value : undefined;
+}
+
 function resolveStatus(
   functionName: string,
   analysis: TestAnalysisReport,
 ): { status: TestMatchStatus; testReferences: TestReference[] } {
-  const runtimeRefs = analysis.coveredByRuntime[functionName];
+  const runtimeRefs = getOwnRefs(analysis.coveredByRuntime, functionName);
   if (runtimeRefs !== undefined && runtimeRefs.length > 0) {
     return { status: 'COVERED_RUNTIME', testReferences: runtimeRefs };
   }
-  const staticRefs = analysis.coveredByStaticAst[functionName];
+  const staticRefs = getOwnRefs(analysis.coveredByStaticAst, functionName);
   if (staticRefs !== undefined && staticRefs.length > 0) {
     return { status: 'COVERED_STATIC_AST', testReferences: staticRefs };
   }

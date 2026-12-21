@@ -1,5 +1,5 @@
 export * from './types.js';
-export { SyzygyRpcClient } from './rpc/client.js';
+export { SyzygyRpcClient, redactRpcUrl } from './rpc/client.js';
 export type {
   GetEventsParams,
   GetEventsResponse,

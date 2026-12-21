@@ -8,6 +8,7 @@ import type {
 import type { SyzygyRpcClient } from '../rpc/client.js';
 
 const SPEC_SECTION_NAME = 'contractspecv0';
+const MAX_WASM_BYTES = 8 * 1024 * 1024; // 8 MB defensive cap for WASM spec parsing
 
 type CachedSpec =
   | { status: 'LOADED'; specBytes: number; functions: SpecFunction[]; events: SpecEvent[] }
@@ -201,6 +202,14 @@ export async function extractContractSpec(
     }
 
     const wasm = codeEntry.val.value.code;
+    if (wasm.byteLength > MAX_WASM_BYTES) {
+      return unavailable(
+        contractId,
+        network,
+        `Contract WASM exceeds maximum allowed size (${MAX_WASM_BYTES} bytes)`,
+        wasmHash,
+      );
+    }
     const sections = extractCustomSections(wasm, SPEC_SECTION_NAME);
     if (sections.length === 0) {
       const reason = 'WASM does not contain a contractspecv0 custom section';
