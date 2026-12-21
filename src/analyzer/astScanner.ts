@@ -38,9 +38,11 @@ const NON_CONTRACT_METHODS = new Set([
   'flatMap', 'sort', 'reverse', 'keys', 'values', 'entries', 'at', 'fill',
   // Array statics
   'from', 'of', 'isArray',
-  // Object statics
+  // Object statics & Object.prototype built-ins
   'assign', 'freeze', 'create', 'defineProperty', 'defineProperties',
   'getOwnPropertyNames', 'getOwnPropertyDescriptor', 'hasOwn',
+  'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable', 'toLocaleString',
+  'constructor', '__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__',
   // Promise
   'then', 'catch', 'finally', 'all', 'allSettled', 'race', 'any', 'resolve', 'reject',
   // String.prototype
@@ -129,6 +131,27 @@ function isStringLiteralLike(node: ts.Node): node is ts.StringLiteralLike {
   return ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node);
 }
 
+/**
+ * Evaluates simple static constant expressions for dead-code / skipIf folding.
+ * Returns `true`, `false`, or `undefined` when not statically known.
+ */
+function evalStaticBoolean(expr: ts.Expression | undefined): boolean | undefined {
+  if (expr === undefined) return undefined;
+  if (ts.isParenthesizedExpression(expr)) return evalStaticBoolean(expr.expression);
+  if (expr.kind === ts.SyntaxKind.TrueKeyword) return true;
+  if (expr.kind === ts.SyntaxKind.FalseKeyword || expr.kind === ts.SyntaxKind.NullKeyword) {
+    return false;
+  }
+  if (ts.isIdentifier(expr) && expr.text === 'undefined') return false;
+  if (ts.isNumericLiteral(expr)) return Number(expr.text) !== 0;
+  if (isStringLiteralLike(expr)) return expr.text.length > 0;
+  if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.ExclamationToken) {
+    const inner = evalStaticBoolean(expr.operand);
+    return inner === undefined ? undefined : !inner;
+  }
+  return undefined;
+}
+
 function isSkippedTestCall(node: ts.CallExpression): boolean {
   const expr = node.expression;
 
@@ -160,17 +183,25 @@ function isSkippedTestCall(node: ts.CallExpression): boolean {
     }
   }
 
-  // it.skipIf(true)(...), test.skipIf(true)(...), describe.skipIf(true)(...)
-  if (ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression)) {
-    const method = expr.expression.name.text;
-    const root = expr.expression.expression;
-    if (
-      ts.isIdentifier(root) &&
-      SKIPPABLE_TEST_ROOTS.has(root.text) &&
-      ((method === 'skipIf' && expr.arguments[0]?.kind === ts.SyntaxKind.TrueKeyword) ||
-        (method === 'runIf' && expr.arguments[0]?.kind === ts.SyntaxKind.FalseKeyword))
+  // it.skipIf(truthy)(...), it['skipIf'](truthy)(...), it.runIf(falsy)(...)
+  if (ts.isCallExpression(expr)) {
+    let method: string | undefined;
+    let root: ts.Expression | undefined;
+    if (ts.isPropertyAccessExpression(expr.expression)) {
+      method = expr.expression.name.text;
+      root = expr.expression.expression;
+    } else if (
+      ts.isElementAccessExpression(expr.expression) &&
+      isStringLiteralLike(expr.expression.argumentExpression)
     ) {
-      return true;
+      method = expr.expression.argumentExpression.text;
+      root = expr.expression.expression;
+    }
+    if (root !== undefined && ts.isIdentifier(root) && SKIPPABLE_TEST_ROOTS.has(root.text)) {
+      const condVal = evalStaticBoolean(expr.arguments[0]);
+      if ((method === 'skipIf' && condVal === true) || (method === 'runIf' && condVal === false)) {
+        return true;
+      }
     }
   }
 
@@ -239,8 +270,13 @@ function handleCallExpression(
   const snippet = getSnippet(sourceFile, node);
 
   if (ts.isElementAccessExpression(expr)) {
+    const receiver = expr.expression;
     const arg = expr.argumentExpression;
     if (isStringLiteralLike(arg)) {
+      if (ts.isIdentifier(receiver)) {
+        if (TEST_FRAMEWORK_RECEIVERS.has(receiver.text)) return;
+        if (TX_HELPER_RECEIVERS.has(receiver.text) && TX_HELPER_METHODS.has(arg.text)) return;
+      }
       if (!NON_CONTRACT_METHODS.has(arg.text)) {
         addStaticCall(acc, arg.text, filePath, line, snippet);
       }
@@ -316,17 +352,17 @@ function visitNode(
   filePath: string,
   acc: ScanAccumulator,
 ): void {
-  // Skip unreachable dead branches (`if (false)`, `while (false)`, `for (; false; )`)
-  if (ts.isIfStatement(node) && node.expression.kind === ts.SyntaxKind.FalseKeyword) {
+  // Skip unreachable dead branches (`if (false)`, `if (0)`, `while (0)`, `for (; 0; )`, etc.)
+  if (ts.isIfStatement(node) && evalStaticBoolean(node.expression) === false) {
     if (node.elseStatement !== undefined) {
       visitNode(node.elseStatement, sourceFile, filePath, acc);
     }
     return;
   }
-  if (ts.isWhileStatement(node) && node.expression.kind === ts.SyntaxKind.FalseKeyword) {
+  if (ts.isWhileStatement(node) && evalStaticBoolean(node.expression) === false) {
     return;
   }
-  if (ts.isForStatement(node) && node.condition?.kind === ts.SyntaxKind.FalseKeyword) {
+  if (ts.isForStatement(node) && evalStaticBoolean(node.condition) === false) {
     return;
   }
 

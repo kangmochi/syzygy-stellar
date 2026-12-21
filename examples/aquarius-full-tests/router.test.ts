@@ -8,7 +8,7 @@
 import {
   createLocalAquariusStub,
   executeAquariusFullDemoSuite,
-} from '../../src/demo/aquariusSuite.js';
+} from '../../dist/index.js';
 
 export const AQUARIUS_ROUTER_ID =
   'CBQDHNBFBZYE4MKPWBSJOPIYLW4SFSXAXUTSXJN76GNKYVYPCKWC6QUK';

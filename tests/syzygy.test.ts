@@ -309,6 +309,9 @@ if (false) {
 while (false) {
   await client.while_false_fn();
 }
+while (0) {
+  await client.numeric_while_fn();
+}
 it.skip('skipped', async () => {
   await client.skipped_fn();
 });
@@ -318,13 +321,18 @@ it['skip']('bracket skipped', async () => {
 it.skipIf(true)('skipIf skipped', async () => {
   await client.skip_if_fn();
 });
+it.skipIf(1)('numeric skipIf skipped', async () => {
+  await client.numeric_skip_if_fn();
+});
 describe.skip('skipped block', () => {
   it('inner', async () => {
     await client.skipped_inner();
   });
 });
 await tx.simulate();
+await tx['simulate']();
 await tx.signAndSend();
+obj.hasOwnProperty('x');
 await client.send({ to: 'G1', amount: 1n });
 `,
     );

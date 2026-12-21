@@ -89,27 +89,84 @@ describe('Module A — RPC client failover & 429 retry', () => {
     expect(() => new SyzygyRpcClient('mainnet', 'https://user:pass@example.com')).toThrow(TypeError);
   });
 
-  it('redacts query-string API keys from endpoints and error messages and disables redirects', async () => {
+  it('redacts query-string API keys from endpoints, reflected HTTP/JSON-RPC error bodies, and disables redirects', async () => {
     let capturedRedirect: RequestRedirect | undefined;
+    let callNum = 0;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
       capturedRedirect = init?.redirect;
-      return new Response('unauthorized', { status: 401 });
+      callNum += 1;
+      const body = JSON.parse(String(init?.body)) as { id: number };
+      if (callNum === 1) {
+        return new Response('reflected secret: TOPSECRET_TOKEN_999 and #SECRET_FRAG', {
+          status: 401,
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          error: {
+            code: -32000,
+            message: 'upstream failed for https://rpc.example.com/soroban?api_key=TOPSECRET_TOKEN_999#SECRET_FRAG',
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
     });
 
     const client = new SyzygyRpcClient(
       'mainnet',
-      'https://rpc.example.com/soroban?api_key=TOPSECRET_TOKEN_999#frag',
+      'https://rpc.example.com/soroban?api_key=TOPSECRET_TOKEN_999#SECRET_FRAG',
     );
     expect(client.getActiveEndpoint()).toBe('https://rpc.example.com/soroban?[REDACTED]');
     expect(client.getActiveEndpoint()).not.toContain('TOPSECRET_TOKEN_999');
 
-    await expect(client.getHealth()).rejects.toThrow(/https:\/\/rpc\.example\.com\/soroban\?\[REDACTED\]/);
+    // 1. Reflected HTTP 401 error body must scrub query secret & fragment
     try {
       await client.getHealth();
+      expect.unreachable('expected HTTP 401 error');
     } catch (err) {
-      expect(String(err)).not.toContain('TOPSECRET_TOKEN_999');
+      const msg = String(err);
+      expect(msg).toContain('https://rpc.example.com/soroban?[REDACTED]');
+      expect(msg).not.toContain('TOPSECRET_TOKEN_999');
+      expect(msg).not.toContain('SECRET_FRAG');
     }
+
+    // 2. Reflected JSON-RPC error message must scrub query secret & fragment
+    try {
+      await client.getHealth();
+      expect.unreachable('expected JSON-RPC error');
+    } catch (err) {
+      const msg = String(err);
+      expect(msg).not.toContain('TOPSECRET_TOKEN_999');
+      expect(msg).not.toContain('SECRET_FRAG');
+    }
+
     expect(capturedRedirect).toBe('error');
+  });
+
+  it('cancels and rejects chunked streaming RPC responses exceeding 20 MB without Content-Length', async () => {
+    let cancelled = false;
+    let chunksEmitted = 0;
+    const chunkSize = 1024 * 1024; // 1 MB chunks
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksEmitted += 1;
+        controller.enqueue(new Uint8Array(chunkSize));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(stream, { status: 200 }),
+    );
+
+    const client = new SyzygyRpcClient('mainnet', 'https://rpc.example.com/soroban');
+    await expect(client.getHealth()).rejects.toThrow(/exceeded maximum size/);
+    expect(cancelled).toBe(true);
+    expect(chunksEmitted).toBeLessThanOrEqual(22);
   });
 });
 
