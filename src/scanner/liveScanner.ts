@@ -13,7 +13,7 @@ import { extractContractSpec } from '../spec/extractor.js';
 
 type JsonObject = Record<string, unknown>;
 
-interface RootCall {
+export interface RootCall {
   contractId: string;
   functionName: string;
 }
@@ -44,10 +44,11 @@ function objectAt(value: unknown, ...path: string[]): JsonObject | undefined {
   return current;
 }
 
-function extractRootCalls(envelopeJson: unknown): RootCall[] {
+export function extractRootCalls(envelopeJson: unknown): RootCall[] {
   const envelope = asObject(envelopeJson);
   const transaction =
     objectAt(envelope, 'tx', 'tx') ??
+    objectAt(envelope, 'tx_fee_bump', 'tx', 'inner_tx', 'tx', 'tx') ??
     objectAt(envelope, 'fee_bump', 'tx', 'inner_tx', 'tx', 'tx');
   const operations = transaction?.operations;
   if (!Array.isArray(operations)) return [];
@@ -70,7 +71,7 @@ function diagnosticContractId(topic: unknown): string | undefined {
   return StrKey.encodeContract(Uint8Array.from(Buffer.from(bytes, 'hex')));
 }
 
-function extractDiagnosticCalls(diagnosticEventsJson: unknown): RootCall[] {
+export function extractDiagnosticCalls(diagnosticEventsJson: unknown): RootCall[] {
   if (!Array.isArray(diagnosticEventsJson)) return [];
 
   const calls: RootCall[] = [];
@@ -177,12 +178,15 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
-export async function scanContractTraffic(options: ScanOptions): Promise<ScanReport> {
+export async function scanContractTraffic(
+  options: ScanOptions,
+  rpcClient?: SyzygyRpcClient,
+): Promise<ScanReport> {
   if (!StrKey.isValidContract(options.contractId)) {
     throw new TypeError(`Invalid Stellar contract ID: ${options.contractId}`);
   }
 
-  const rpc = new SyzygyRpcClient(options.network, options.rpcUrl);
+  const rpc = rpcClient ?? new SyzygyRpcClient(options.network, options.rpcUrl);
   const health = await rpc.getHealth();
   const endLedger = health.latestLedger;
   const requestedWindow = Number.isFinite(options.windowLedgers)
@@ -205,61 +209,65 @@ export async function scanContractTraffic(options: ScanOptions): Promise<ScanRep
   const observedEvents = new Map<string, EventAggregate>();
   let eventsInspected = 0;
   let eventDiscoveryTruncated = false;
-  let cursor: string | undefined;
-  const eventPageLimit = 100;
 
-  try {
-    do {
-      const page = await rpc.getEvents({
-        ...(cursor === undefined
-          ? { startLedger, endLedger: endLedger + 1 }
-          : { cursor }),
-        filters: [{ type: 'contract', contractIds: [options.contractId] }],
-        pagination: { limit: eventPageLimit },
-        xdrFormat: 'json',
-      });
+  // When explicit --tx hashes are supplied, operate in pure tx-list mode (do not dilute with getEvents)
+  if (suppliedTxHashes.length === 0) {
+    let cursor: string | undefined;
+    const eventPageLimit = 100;
 
-      for (const event of page.events) {
-        if (typeof event.id === 'string' && event.id.length > 0) {
-          if (seenEventIds.has(event.id)) continue;
-          seenEventIds.add(event.id);
+    try {
+      do {
+        const page = await rpc.getEvents({
+          ...(cursor === undefined
+            ? { startLedger, endLedger: endLedger + 1 }
+            : { cursor }),
+          filters: [{ type: 'contract', contractIds: [options.contractId] }],
+          pagination: { limit: eventPageLimit },
+          xdrFormat: 'json',
+        });
+
+        for (const event of page.events) {
+          if (typeof event.id === 'string' && event.id.length > 0) {
+            if (seenEventIds.has(event.id)) continue;
+            seenEventIds.add(event.id);
+          }
+          if (eventsInspected >= maxEvents) {
+            eventDiscoveryTruncated = true;
+            break;
+          }
+          eventsInspected += 1;
+          if (typeof event.txHash === 'string' && event.txHash.length > 0) {
+            eventTxHashes.add(event.txHash.toLowerCase());
+          }
+          if (event.contractId === options.contractId) {
+            const topicKey = eventTopicKey(event);
+            let aggregate = observedEvents.get(topicKey);
+            if (aggregate === undefined) {
+              aggregate = { observedCount: 0, sampleTxs: [], sampleHashes: new Set<string>() };
+              observedEvents.set(topicKey, aggregate);
+            }
+            aggregate.observedCount += 1;
+            addSample(aggregate, evidenceTx(event.txHash, event.ledger, 'direct', options.network));
+          }
         }
-        if (eventsInspected >= maxEvents) {
+
+        const nextCursor = page.cursor;
+        if (eventTxHashes.size >= maxTransactions) {
           eventDiscoveryTruncated = true;
           break;
         }
-        eventsInspected += 1;
-        if (typeof event.txHash === 'string' && event.txHash.length > 0) {
-          eventTxHashes.add(event.txHash.toLowerCase());
+        if (eventsInspected >= maxEvents) {
+          eventDiscoveryTruncated ||= page.events.length >= eventPageLimit && nextCursor.length > 0;
+          break;
         }
-        if (event.contractId === options.contractId) {
-          const topicKey = eventTopicKey(event);
-          let aggregate = observedEvents.get(topicKey);
-          if (aggregate === undefined) {
-            aggregate = { observedCount: 0, sampleTxs: [], sampleHashes: new Set<string>() };
-            observedEvents.set(topicKey, aggregate);
-          }
-          aggregate.observedCount += 1;
-          addSample(aggregate, evidenceTx(event.txHash, event.ledger, 'direct', options.network));
-        }
-      }
-
-      const nextCursor = page.cursor;
-      if (eventTxHashes.size >= maxTransactions) {
-        eventDiscoveryTruncated = true;
-        break;
-      }
-      if (eventsInspected >= maxEvents) {
-        eventDiscoveryTruncated ||= page.events.length >= eventPageLimit && nextCursor.length > 0;
-        break;
-      }
-      if (page.events.length < eventPageLimit || nextCursor.length === 0 || nextCursor === cursor) break;
-      cursor = nextCursor;
-    } while (true);
-  } catch (error) {
-    warnings.push(
-      `Event discovery failed; continuing with supplied transaction hashes only: ${error instanceof Error ? error.message : String(error)}`,
-    );
+        if (page.events.length < eventPageLimit || nextCursor.length === 0 || nextCursor === cursor) break;
+        cursor = nextCursor;
+      } while (true);
+    } catch (error) {
+      warnings.push(
+        `Event discovery failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 
   if (eventDiscoveryTruncated) {
@@ -268,10 +276,9 @@ export async function scanContractTraffic(options: ScanOptions): Promise<ScanRep
     );
   }
 
-  const finalTxHashes = [
-    ...suppliedTxHashes,
-    ...[...eventTxHashes].filter((txHash) => !suppliedTxHashSet.has(txHash)),
-  ].slice(0, maxTransactions);
+  const finalTxHashes = (
+    suppliedTxHashes.length > 0 ? suppliedTxHashes : [...eventTxHashes]
+  ).slice(0, maxTransactions);
 
   if (suppliedTxHashes.length > maxTransactions) {
     warnings.push(
@@ -280,7 +287,7 @@ export async function scanContractTraffic(options: ScanOptions): Promise<ScanRep
   }
 
   const hasEventTransactions = finalTxHashes.some((txHash) => eventTxHashes.has(txHash));
-  const hasSuppliedTransactions = finalTxHashes.some((txHash) => suppliedTxHashSet.has(txHash));
+  const hasSuppliedTransactions = suppliedTxHashes.length > 0;
   const discoveryMethod: ScanReport['discoveryMethod'] =
     hasEventTransactions && hasSuppliedTransactions
       ? 'hybrid'
@@ -290,6 +297,7 @@ export async function scanContractTraffic(options: ScanOptions): Promise<ScanRep
 
   const functions = new Map<string, FunctionAggregate>();
   const inspectedTxHashes = new Set<string>();
+  const txCallKinds = new Map<string, CallKind>();
   let diagnosticEventsAvailable = false;
   let transactionsInspected = 0;
   let failedTransactions = 0;
@@ -307,7 +315,7 @@ export async function scanContractTraffic(options: ScanOptions): Promise<ScanRep
       if (transaction.status === 'FAILED') failedTransactions += 1;
       if (Array.isArray(transaction.diagnosticEventsJson)) diagnosticEventsAvailable = true;
 
-      const resolvedHash = transaction.txHash || txHash;
+      const resolvedHash = (transaction.txHash || txHash).toLowerCase();
       const resolvedLedger = transaction.ledger ?? 0;
       const directSample = evidenceTx(resolvedHash, resolvedLedger, 'direct', options.network);
       const subSample = evidenceTx(resolvedHash, resolvedLedger, 'sub_call', options.network);
@@ -317,6 +325,7 @@ export async function scanContractTraffic(options: ScanOptions): Promise<ScanRep
 
       for (const call of directCalls) {
         recordFunctionCall(functions, call.functionName, 'direct', directSample);
+        txCallKinds.set(resolvedHash, 'direct');
       }
 
       if (includeSubCalls) {
@@ -336,6 +345,9 @@ export async function scanContractTraffic(options: ScanOptions): Promise<ScanRep
           }
           if (call.contractId === options.contractId) {
             recordFunctionCall(functions, call.functionName, 'sub_call', subSample);
+            if (!txCallKinds.has(resolvedHash)) {
+              txCallKinds.set(resolvedHash, 'sub_call');
+            }
           }
         }
       }
@@ -346,16 +358,30 @@ export async function scanContractTraffic(options: ScanOptions): Promise<ScanRep
     }
   });
 
+  // Align observedEvents sample callKind with actual tx inspection results
+  for (const aggregate of observedEvents.values()) {
+    for (const sample of aggregate.sampleTxs) {
+      const resolvedKind = txCallKinds.get(sample.txHash.toLowerCase());
+      if (resolvedKind !== undefined) {
+        sample.callKind = resolvedKind;
+      }
+    }
+  }
+
   const spec = await extractContractSpec(rpc, options.contractId, options.network);
   if (spec.status === 'SPEC_UNAVAILABLE') {
     warnings.push(`Contract spec unavailable: ${spec.reason ?? 'unknown reason'}`);
   }
 
-  const allSuppliedInspected = suppliedTxHashes.every((txHash) => inspectedTxHashes.has(txHash));
+  const allSuppliedInspected =
+    suppliedTxHashes.length > 0 &&
+    suppliedTxHashes.length <= maxTransactions &&
+    suppliedTxHashes.every((txHash) => inspectedTxHashes.has(txHash));
   const coverageStatus: ScanReport['coverageStatus'] =
-    suppliedTxHashes.length > 0 && allSuppliedInspected
+    discoveryMethod === 'tx-list' && allSuppliedInspected
       ? 'COMPLETE_FOR_TX_INPUT'
       : 'PARTIAL_EVENT_ANCHORED';
+
   if (suppliedTxHashes.some((txHash) => !inspectedTxHashes.has(txHash))) {
     warnings.push(
       'One or more supplied transaction hashes were not found or could not be inspected; tx-input coverage is incomplete.',

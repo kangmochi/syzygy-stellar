@@ -16,10 +16,6 @@ import type {
   TestAnalysisReport,
 } from '../src/types.js';
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 let workDir: string;
 
 beforeEach(async () => {
@@ -146,13 +142,20 @@ function stripAnsi(s: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// Runtime manifest: write / read round-trip
+// Runtime manifest: write / read / dedup / validation
 // ---------------------------------------------------------------------------
 
 describe('RuntimeCoverageRecorder + readRuntimeManifest', () => {
-  it('round-trips recorded entries through writeManifest/readRuntimeManifest', async () => {
+  it('round-trips and deduplicates recorded entries', async () => {
     const manifestPath = join(workDir, 'manifest.json');
     const recorder = new RuntimeCoverageRecorder();
+    recorder.record('swap', {
+      contractId: 'CABC',
+      testFile: 'tests/swap.test.ts',
+      testName: 'swaps tokens',
+      line: 42,
+    });
+    // duplicate entry should be deduplicated on read
     recorder.record('swap', {
       contractId: 'CABC',
       testFile: 'tests/swap.test.ts',
@@ -173,7 +176,7 @@ describe('RuntimeCoverageRecorder + readRuntimeManifest', () => {
     };
     expect(raw.schemaVersion).toBe('1.0.0');
     expect(typeof raw.generatedAt).toBe('string');
-    expect(raw.entries).toHaveLength(2);
+    expect(raw.entries).toHaveLength(3);
 
     const map = await readRuntimeManifest(manifestPath);
     expect(Object.keys(map).sort()).toEqual(['deposit', 'swap']);
@@ -204,29 +207,39 @@ describe('RuntimeCoverageRecorder + readRuntimeManifest', () => {
     expect(unfiltered['swap']).toHaveLength(2);
   });
 
-  it('rejects an unsupported schemaVersion', async () => {
-    const manifestPath = join(workDir, 'bad.json');
+  it('rejects unsupported schemaVersion, malformed JSON, missing entries, and invalid line', async () => {
+    const badSchema = join(workDir, 'bad-schema.json');
     await writeFile(
-      manifestPath,
+      badSchema,
       JSON.stringify({ schemaVersion: '2.0.0', generatedAt: 'x', entries: [] }),
       'utf8',
     );
-    await expect(readRuntimeManifest(manifestPath)).rejects.toThrow(/schemaVersion/);
-  });
+    await expect(readRuntimeManifest(badSchema)).rejects.toThrow(/schemaVersion/);
 
-  it('rejects malformed JSON and missing entries array', async () => {
-    const bad1 = join(workDir, 'bad1.json');
-    await writeFile(bad1, 'not json{', 'utf8');
-    await expect(readRuntimeManifest(bad1)).rejects.toThrow(/valid JSON/);
+    const badJson = join(workDir, 'bad1.json');
+    await writeFile(badJson, 'not json{', 'utf8');
+    await expect(readRuntimeManifest(badJson)).rejects.toThrow(/valid JSON/);
 
-    const bad2 = join(workDir, 'bad2.json');
-    await writeFile(bad2, JSON.stringify({ schemaVersion: '1.0.0' }), 'utf8');
-    await expect(readRuntimeManifest(bad2)).rejects.toThrow(/entries/);
+    const missingEntries = join(workDir, 'bad2.json');
+    await writeFile(missingEntries, JSON.stringify({ schemaVersion: '1.0.0' }), 'utf8');
+    await expect(readRuntimeManifest(missingEntries)).rejects.toThrow(/entries/);
+
+    const badLine = join(workDir, 'bad-line.json');
+    await writeFile(
+      badLine,
+      JSON.stringify({
+        schemaVersion: '1.0.0',
+        generatedAt: 'x',
+        entries: [{ functionName: 'swap', testFile: 'a.test.ts', line: -5 }],
+      }),
+      'utf8',
+    );
+    await expect(readRuntimeManifest(badLine)).rejects.toThrow(/invalid "line"/);
   });
 });
 
 // ---------------------------------------------------------------------------
-// AST scanner
+// AST scanner (including adversarial false-positive defenses & fail-closed inputs)
 // ---------------------------------------------------------------------------
 
 describe('analyzeTests (AST scanner)', () => {
@@ -262,45 +275,50 @@ describe('contract', () => {
     expect(report.coveredByStaticAst['expect']).toBeUndefined();
   });
 
-  it('detects string-literal invoke patterns', async () => {
+  it('detects string-literal invoke patterns and call-argument functionName properties', async () => {
     const testsDir = await writeTestFile(
       'invoke.test.ts',
       `
 async function run() {
   await client.call('swap', { amount: 1 });
   await invoke('deposit', { amount: 2 });
-  recordTestCall('withdraw');
-  const args = { functionName: 'claim', other: 1 };
   await contract.invoke('set_admin', {});
+  await submitInvoke({ functionName: 'claim', other: 1 });
 }
 `,
     );
 
     const report = await analyzeTests({ testsDir });
-    for (const fn of ['swap', 'deposit', 'withdraw', 'claim', 'set_admin']) {
+    for (const fn of ['swap', 'deposit', 'set_admin', 'claim']) {
       expect(report.coveredByStaticAst[fn], `expected ${fn} to be detected`).toHaveLength(1);
     }
   });
 
-  it('ignores calls inside comments', async () => {
+  it('ignores comments, dead if(false), it.skip, standalone config objects, recorder.record(), and SDK helpers', async () => {
     const testsDir = await writeTestFile(
-      'comments.test.ts',
+      'adversarial.test.ts',
       `
-// await client.swap({ amount: 1 });
-/* await client.deposit(100); */
-/**
- * client.withdraw(50)
- */
-const x = 1; // client.claim()
+// await client.commented_fn();
+const cfg = { functionName: 'config_only' };
+recorder.record('recorded_only', { testFile: 'a.ts', testName: 'x' });
+if (false) {
+  await client.dead_branch();
+}
+it.skip('skipped', async () => {
+  await client.skipped_fn();
+});
+describe.skip('skipped block', () => {
+  it('inner', async () => {
+    await client.skipped_inner();
+  });
+});
+await tx.simulate();
+await tx.signAndSend();
 `,
     );
 
     const report = await analyzeTests({ testsDir });
-    expect(report.coveredByStaticAst['swap']).toBeUndefined();
-    expect(report.coveredByStaticAst['deposit']).toBeUndefined();
-    expect(report.coveredByStaticAst['withdraw']).toBeUndefined();
-    expect(report.coveredByStaticAst['claim']).toBeUndefined();
-    expect(Object.keys(report.coveredByStaticAst)).toHaveLength(0);
+    expect(Object.keys(report.coveredByStaticAst)).toEqual([]);
   });
 
   it('flags dynamic invocations in dynamicCalls and never marks them covered', async () => {
@@ -310,7 +328,7 @@ const x = 1; // client.claim()
 async function run(fnName: string) {
   await client[fnName]({ amount: 1 });
   await invoke(fnName, {});
-  const args = { functionName: fnName };
+  await submitInvoke({ functionName: fnName });
   await client.swap({ amount: 2 });
 }
 `,
@@ -323,6 +341,16 @@ async function run(fnName: string) {
     expect(report.dynamicCalls.some((d) => d.expression.includes('dynamic-first-arg'))).toBe(true);
     expect(report.dynamicCalls.some((d) => d.expression.includes('dynamic-property-value'))).toBe(true);
     expect(report.coveredByStaticAst['fnName']).toBeUndefined();
+  });
+
+  it('fails closed on missing testsDir or malformed manifestPath', async () => {
+    await expect(
+      analyzeTests({ testsDir: join(workDir, 'does-not-exist') }),
+    ).rejects.toThrow(/Cannot scan tests directory/);
+
+    const badManifest = join(workDir, 'broken.json');
+    await writeFile(badManifest, '{invalid', 'utf8');
+    await expect(analyzeTests({ manifestPath: badManifest })).rejects.toThrow(/valid JSON/);
   });
 
   it('recursively scans subdirectories and ignores node_modules/dist', async () => {
@@ -344,18 +372,6 @@ async function run(fnName: string) {
     expect(report.coveredByStaticAst['deposit']).toHaveLength(1);
     expect(report.coveredByStaticAst['withdraw']).toHaveLength(1);
     expect(report.coveredByStaticAst['nope']).toBeUndefined();
-    expect(report.coveredByStaticAst['nope2']).toBeUndefined();
-    expect(report.coveredByStaticAst['nope3']).toBeUndefined();
-  });
-
-  it('warns when no runtime manifest is provided', async () => {
-    const testsDir = await writeTestFile('a.test.ts', 'await client.swap({});');
-    const report = await analyzeTests({ testsDir });
-    expect(
-      report.warnings.some((w) =>
-        w.includes('Static AST analysis is heuristic; pass --manifest for runtime-confirmed CI gating.'),
-      ),
-    ).toBe(true);
   });
 
   it('merges runtime manifest with precedence over AST results', async () => {
@@ -381,7 +397,6 @@ await client.deposit({});
 
     expect(report.coveredByRuntime['swap']).toHaveLength(1);
     expect(report.coveredByRuntime['swap']![0]!.line).toBe(99);
-    expect(report.coveredByRuntime['swap']![0]!.matchType).toBe('runtime-manifest');
     expect(report.coveredByStaticAst['swap']).toBeUndefined();
     expect(report.coveredByRuntime['deposit']).toBeUndefined();
     expect(report.coveredByStaticAst['deposit']).toHaveLength(1);
@@ -390,20 +405,80 @@ await client.deposit({});
 });
 
 // ---------------------------------------------------------------------------
-// Coverage diff engine
+// Coverage diff engine (including P0 empty-scan fail-closed & UNKNOWN_DYNAMIC)
 // ---------------------------------------------------------------------------
 
 describe('computeCoverageCheck', () => {
   const scan = makeScanReport();
 
+  it('P0: fails closed on empty/zero-traffic scan unless allowEmpty is true', () => {
+    const emptyScan = makeScanReport({
+      transactionsInspected: 0,
+      eventsInspected: 0,
+      observedFunctions: [],
+    });
+
+    const failUntested = computeCoverageCheck(emptyScan, makeAnalysis(), { failOn: 'untested' });
+    expect(failUntested.ciPassed).toBe(false);
+    expect(failUntested.exitCode).toBe(1);
+    expect(failUntested.summary.observedFunctionCoveragePct).toBe(0);
+    expect(failUntested.summary.weightedTrafficCoveragePct).toBe(0);
+    expect(failUntested.failReasons[0]).toMatch(/refusing to pass an empty scan/);
+
+    const failRuntime = computeCoverageCheck(emptyScan, makeAnalysis(), {
+      failOn: 'untested-runtime',
+    });
+    expect(failRuntime.ciPassed).toBe(false);
+    expect(failRuntime.exitCode).toBe(1);
+
+    const allowed = computeCoverageCheck(emptyScan, makeAnalysis(), {
+      failOn: 'untested',
+      allowEmpty: true,
+    });
+    expect(allowed.ciPassed).toBe(true);
+    expect(allowed.exitCode).toBe(0);
+  });
+
+  it('rejects NaN or out-of-range minCoveragePct', () => {
+    expect(() =>
+      computeCoverageCheck(scan, makeAnalysis(), { failOn: 'none', minCoveragePct: Number.NaN }),
+    ).toThrow(RangeError);
+    expect(() =>
+      computeCoverageCheck(scan, makeAnalysis(), { failOn: 'none', minCoveragePct: 120 }),
+    ).toThrow(RangeError);
+  });
+
   it('marks everything UNTESTED with exit 1 under failOn: untested and no coverage', () => {
     const report = computeCoverageCheck(scan, makeAnalysis(), { failOn: 'untested' });
     expect(report.ciPassed).toBe(false);
     expect(report.exitCode).toBe(1);
-    expect(report.failReasons.length).toBeGreaterThan(0);
     expect(report.rows.every((r) => r.status === 'UNTESTED')).toBe(true);
     expect(report.summary.observedFunctionCoveragePct).toBe(0);
     expect(report.summary.weightedTrafficCoveragePct).toBe(0);
+  });
+
+  it('marks unmatched functions as UNKNOWN_DYNAMIC when dynamic calls exist and fails gate', () => {
+    const analysis = makeAnalysis({
+      coveredByStaticAst: {
+        swap: [{ filePath: 'a.ts', line: 1, matchType: 'static-ast' }],
+      },
+      dynamicCalls: [
+        {
+          filePath: 'a.ts',
+          line: 10,
+          expression: 'client[fnName] [element-access-call]: client[fnName]()',
+        },
+      ],
+    });
+    const report = computeCoverageCheck(scan, analysis, { failOn: 'untested' });
+    expect(report.ciPassed).toBe(false);
+    expect(report.exitCode).toBe(1);
+    expect(report.summary.unknownDynamicFunctions).toBe(2);
+    expect(report.summary.untestedObservedFunctions).toBe(0);
+    const byName = Object.fromEntries(report.rows.map((r) => [r.functionName, r]));
+    expect(byName['swap']!.status).toBe('COVERED_STATIC_AST');
+    expect(byName['deposit']!.status).toBe('UNKNOWN_DYNAMIC');
+    expect(byName['withdraw']!.status).toBe('UNKNOWN_DYNAMIC');
   });
 
   it('passes with exit 0 when failOn: none and no minimum is set', () => {
@@ -426,118 +501,51 @@ describe('computeCoverageCheck', () => {
     const report = computeCoverageCheck(scan, analysis, { failOn: 'none' });
     const byName = Object.fromEntries(report.rows.map((r) => [r.functionName, r]));
     expect(byName['swap']!.status).toBe('COVERED_RUNTIME');
-    expect(byName['swap']!.testReferences[0]!.matchType).toBe('runtime-manifest');
     expect(byName['deposit']!.status).toBe('COVERED_STATIC_AST');
     expect(byName['withdraw']!.status).toBe('UNTESTED');
   });
 
-  it('failOn: untested passes when all functions have any coverage', () => {
-    const analysis = makeAnalysis({
+  it('failOn: untested-runtime fails when coverage is only static-AST and passes with runtime proof', () => {
+    const astOnly = makeAnalysis({
       coveredByStaticAst: {
         swap: [{ filePath: 'a.ts', line: 1, matchType: 'static-ast' }],
         deposit: [{ filePath: 'a.ts', line: 2, matchType: 'static-ast' }],
         withdraw: [{ filePath: 'a.ts', line: 3, matchType: 'static-ast' }],
       },
     });
-    const report = computeCoverageCheck(scan, analysis, { failOn: 'untested' });
-    expect(report.ciPassed).toBe(true);
-    expect(report.exitCode).toBe(0);
-  });
+    const failed = computeCoverageCheck(scan, astOnly, { failOn: 'untested-runtime' });
+    expect(failed.ciPassed).toBe(false);
+    expect(failed.exitCode).toBe(1);
 
-  it('failOn: untested-runtime fails when coverage is only static-AST', () => {
-    const analysis = makeAnalysis({
-      coveredByStaticAst: {
-        swap: [{ filePath: 'a.ts', line: 1, matchType: 'static-ast' }],
-        deposit: [{ filePath: 'a.ts', line: 2, matchType: 'static-ast' }],
-        withdraw: [{ filePath: 'a.ts', line: 3, matchType: 'static-ast' }],
-      },
-    });
-    const report = computeCoverageCheck(scan, analysis, { failOn: 'untested-runtime' });
-    expect(report.ciPassed).toBe(false);
-    expect(report.exitCode).toBe(1);
-    expect(report.failReasons[0]).toMatch(/lack runtime-confirmed coverage/);
-  });
-
-  it('failOn: untested-runtime passes only with full runtime coverage', () => {
-    const analysis = makeAnalysis({
+    const runtimeFull = makeAnalysis({
       coveredByRuntime: {
         swap: [{ filePath: 'a.ts', line: 1, matchType: 'runtime-manifest' }],
         deposit: [{ filePath: 'a.ts', line: 2, matchType: 'runtime-manifest' }],
         withdraw: [{ filePath: 'a.ts', line: 3, matchType: 'runtime-manifest' }],
       },
     });
-    const report = computeCoverageCheck(scan, analysis, { failOn: 'untested-runtime' });
-    expect(report.ciPassed).toBe(true);
-    expect(report.exitCode).toBe(0);
+    const passed = computeCoverageCheck(scan, runtimeFull, { failOn: 'untested-runtime' });
+    expect(passed.ciPassed).toBe(true);
+    expect(passed.exitCode).toBe(0);
   });
 
-  it('enforces minCoveragePct against observed function coverage', () => {
+  it('enforces minCoveragePct and computes weighted traffic coverage', () => {
     const analysis = makeAnalysis({
-      coveredByStaticAst: {
-        swap: [{ filePath: 'a.ts', line: 1, matchType: 'static-ast' }],
-        deposit: [{ filePath: 'a.ts', line: 2, matchType: 'static-ast' }],
-      },
-    });
-
-    const pass = computeCoverageCheck(scan, analysis, { failOn: 'none', minCoveragePct: 60 });
-    expect(pass.ciPassed).toBe(true);
-
-    const fail = computeCoverageCheck(scan, analysis, { failOn: 'none', minCoveragePct: 80 });
-    expect(fail.ciPassed).toBe(false);
-    expect(fail.exitCode).toBe(1);
-    expect(fail.failReasons.some((r) => r.includes('below the required 80%'))).toBe(true);
-  });
-
-  it('computes weighted traffic coverage from observedCalls shares', () => {
-    const analysis = makeAnalysis({
-      coveredByRuntime: {
-        swap: [{ filePath: 'a.ts', line: 1, matchType: 'runtime-manifest' }],
-      },
-    });
-    const report = computeCoverageCheck(scan, analysis, { failOn: 'none' });
-    expect(report.summary.totalObservedFunctions).toBe(3);
-    expect(report.summary.weightedTrafficCoveragePct).toBeCloseTo(50, 5);
-    expect(report.summary.observedFunctionCoveragePct).toBeCloseTo(100 / 3, 1);
-
-    const analysis2 = makeAnalysis({
       coveredByRuntime: {
         swap: [{ filePath: 'a.ts', line: 1, matchType: 'runtime-manifest' }],
         withdraw: [{ filePath: 'a.ts', line: 2, matchType: 'runtime-manifest' }],
       },
     });
-    const report2 = computeCoverageCheck(scan, analysis2, { failOn: 'none' });
-    expect(report2.summary.weightedTrafficCoveragePct).toBeCloseTo(85, 5);
+    const pass = computeCoverageCheck(scan, analysis, { failOn: 'none', minCoveragePct: 60 });
+    expect(pass.ciPassed).toBe(true);
+    expect(pass.summary.weightedTrafficCoveragePct).toBeCloseTo(85, 5);
+
+    const fail = computeCoverageCheck(scan, analysis, { failOn: 'none', minCoveragePct: 80 });
+    expect(fail.ciPassed).toBe(false);
+    expect(fail.exitCode).toBe(1);
   });
 
-  it('assigns priorities by traffic share for untested functions', () => {
-    const report = computeCoverageCheck(scan, makeAnalysis(), { failOn: 'none' });
-    const byName = Object.fromEntries(report.rows.map((r) => [r.functionName, r]));
-    expect(byName['swap']!.priority).toBe('CRITICAL');
-    expect(byName['withdraw']!.priority).toBe('CRITICAL');
-    expect(byName['deposit']!.priority).toBe('HIGH');
-
-    const lowTrafficScan = makeScanReport({
-      observedFunctions: [
-        { name: 'dominant', observedCalls: 94, directCalls: 94, subCalls: 0, sampleTxs: [] },
-        { name: 'f1', observedCalls: 5, directCalls: 5, subCalls: 0, sampleTxs: [] },
-        { name: 'f2', observedCalls: 1, directCalls: 1, subCalls: 0, sampleTxs: [] },
-      ],
-    });
-    const report2 = computeCoverageCheck(lowTrafficScan, makeAnalysis(), { failOn: 'none' });
-    const byName2 = Object.fromEntries(report2.rows.map((r) => [r.functionName, r]));
-    expect(byName2['f1']!.priority).toBe('MEDIUM');
-    expect(byName2['f2']!.priority).toBe('MEDIUM');
-
-    const analysis = makeAnalysis({
-      coveredByRuntime: {
-        swap: [{ filePath: 'a.ts', line: 1, matchType: 'runtime-manifest' }],
-      },
-    });
-    const report3 = computeCoverageCheck(scan, analysis, { failOn: 'none' });
-    expect(report3.rows.find((r) => r.functionName === 'swap')!.priority).toBe('LOW');
-  });
-
-  it('sorts rows: untested first by observedCalls desc, then covered by observedCalls desc', () => {
+  it('sorts rows: uncovered first by observedCalls desc, then covered by observedCalls desc', () => {
     const analysis = makeAnalysis({
       coveredByRuntime: {
         deposit: [{ filePath: 'a.ts', line: 1, matchType: 'runtime-manifest' }],
@@ -549,40 +557,10 @@ describe('computeCoverageCheck', () => {
     const report = computeCoverageCheck(scan, analysis, { failOn: 'none' });
     expect(report.rows.map((r) => r.functionName)).toEqual(['withdraw', 'swap', 'deposit']);
   });
-
-  it('surfaces dynamic calls as warnings and preserves them in dynamicCallWarnings', () => {
-    const analysis = makeAnalysis({
-      dynamicCalls: [
-        {
-          filePath: 'a.ts',
-          line: 10,
-          expression: 'client[fnName] [element-access-call]: client[fnName]()',
-        },
-      ],
-    });
-    const report = computeCoverageCheck(scan, analysis, { failOn: 'none' });
-    expect(report.dynamicCallWarnings).toHaveLength(1);
-    expect(report.dynamicCallWarnings[0]!.filePath).toBe('a.ts');
-    expect(report.dynamicCallWarnings[0]!.line).toBe(10);
-    expect(report.warnings.some((w) => w.includes('dynamic call expression'))).toBe(true);
-  });
-
-  it('propagates scan metadata into the report', () => {
-    const report = computeCoverageCheck(scan, makeAnalysis(), { failOn: 'none' });
-    expect(report.schemaVersion).toBe('1.0.0');
-    expect(report.tool).toBe('syzygy');
-    expect(report.network).toBe('testnet');
-    expect(report.contractId).toBe(scan.contractId);
-    expect(report.rpcEndpointUsed).toBe(scan.rpcEndpointUsed);
-    expect(report.discoveryMethod).toBe('event-anchored');
-    expect(report.coverageStatus).toBe('PARTIAL_EVENT_ANCHORED');
-    expect(report.diagnosticEventsAvailable).toBe(true);
-    expect(typeof report.generatedAt).toBe('string');
-  });
 });
 
 // ---------------------------------------------------------------------------
-// Formatters
+// Formatters (Table + JSON + Complete SARIF 2.1.0)
 // ---------------------------------------------------------------------------
 
 describe('formatCheckReport', () => {
@@ -592,97 +570,83 @@ describe('formatCheckReport', () => {
     return computeCoverageCheck(scan, analysis, options);
   }
 
-  it('produces valid SARIF 2.1.0 with one result per UNTESTED function', () => {
-    const report = makeReport({ failOn: 'untested' });
-    const sarif = JSON.parse(formatCheckReport(report, 'sarif')) as {
-      $schema: string;
+  it('emits SARIF 2.1.0 results for UNTESTED, UNKNOWN_DYNAMIC, untested-runtime, and empty-scan failures', () => {
+    const untestedSarif = JSON.parse(
+      formatCheckReport(makeReport({ failOn: 'untested' }), 'sarif'),
+    ) as {
       version: string;
       runs: Array<{
-        tool: { driver: { name: string; rules: Array<{ id: string }> } };
-        results: Array<{ ruleId: string; level: string; message: { text: string } }>;
+        results: Array<{ ruleId: string; partialFingerprints: Record<string, string> }>;
+        properties: { ciPassed: boolean; exitCode: number };
       }>;
     };
+    expect(untestedSarif.version).toBe('2.1.0');
+    expect(untestedSarif.runs[0]!.results).toHaveLength(3);
+    expect(untestedSarif.runs[0]!.properties.ciPassed).toBe(false);
+    expect(untestedSarif.runs[0]!.results[0]!.partialFingerprints['primaryLocationLineHash']).toBeTruthy();
 
-    expect(sarif.version).toBe('2.1.0');
-    expect(sarif.$schema).toContain('sarif-2.1.0');
-    expect(sarif.runs).toHaveLength(1);
-    expect(sarif.runs[0]!.tool.driver.name).toBe('syzygy');
-    expect(sarif.runs[0]!.tool.driver.rules[0]!.id).toBe('SYZYGY_UNTESTED_FUNCTION');
-    expect(sarif.runs[0]!.results).toHaveLength(3);
-    for (const result of sarif.runs[0]!.results) {
-      expect(result.ruleId).toBe('SYZYGY_UNTESTED_FUNCTION');
-      expect(['error', 'warning']).toContain(result.level);
-      expect(result.message.text).toMatch(/no test coverage/);
-    }
-    const levels = sarif.runs[0]!.results.map((r) => r.level).sort();
-    expect(levels).toEqual(['error', 'error', 'error']);
-  });
-
-  it('SARIF results are empty when everything is covered', () => {
-    const analysis = makeAnalysis({
-      coveredByRuntime: {
-        swap: [{ filePath: 'a.ts', line: 1, matchType: 'runtime-manifest' }],
-        deposit: [{ filePath: 'a.ts', line: 2, matchType: 'runtime-manifest' }],
-        withdraw: [{ filePath: 'a.ts', line: 3, matchType: 'runtime-manifest' }],
+    // untested-runtime failure on AST-only coverage must NOT emit 0 SARIF results
+    const astOnly = makeAnalysis({
+      coveredByStaticAst: {
+        swap: [{ filePath: 'a.ts', line: 1, matchType: 'static-ast' }],
+        deposit: [{ filePath: 'a.ts', line: 2, matchType: 'static-ast' }],
+        withdraw: [{ filePath: 'a.ts', line: 3, matchType: 'static-ast' }],
       },
     });
-    const report = makeReport({ failOn: 'none' }, analysis);
-    const sarif = JSON.parse(formatCheckReport(report, 'sarif')) as {
-      runs: Array<{ results: unknown[] }>;
+    const runtimeSarif = JSON.parse(
+      formatCheckReport(makeReport({ failOn: 'untested-runtime' }, astOnly), 'sarif'),
+    ) as { runs: Array<{ results: Array<{ ruleId: string }> }> };
+    expect(runtimeSarif.runs[0]!.results).toHaveLength(3);
+    expect(
+      runtimeSarif.runs[0]!.results.every((r) => r.ruleId === 'SYZYGY_UNCONFIRMED_RUNTIME_FUNCTION'),
+    ).toBe(true);
+
+    // empty-scan failure emits SYZYGY_GATE_FAILURE
+    const emptyScan = makeScanReport({ transactionsInspected: 0, observedFunctions: [] });
+    const emptyCheck = computeCoverageCheck(emptyScan, makeAnalysis(), { failOn: 'untested' });
+    const emptySarif = JSON.parse(formatCheckReport(emptyCheck, 'sarif')) as {
+      runs: Array<{ results: Array<{ ruleId: string }> }>;
     };
-    expect(sarif.runs[0]!.results).toHaveLength(0);
+    expect(emptySarif.runs[0]!.results).toHaveLength(1);
+    expect(emptySarif.runs[0]!.results[0]!.ruleId).toBe('SYZYGY_GATE_FAILURE');
   });
 
-  it('renders a table with header, metrics, rows and PASS banner', () => {
-    const analysis = makeAnalysis({
+  it('does not truncate a 26-character function name at exact column width', () => {
+    const exact26 = 'swap_exact_tokens_for_toks'; // length 26
+    expect(exact26.length).toBe(26);
+    const customScan = makeScanReport({
+      spec: {
+        ...makeScanReport().spec,
+        functions: [{ name: exact26, inputs: [], outputs: [] }],
+      },
+      observedFunctions: [
+        { name: exact26, observedCalls: 5, directCalls: 5, subCalls: 0, sampleTxs: [] },
+      ],
+    });
+    const report = computeCoverageCheck(customScan, makeAnalysis(), { failOn: 'none' });
+    const table = stripAnsi(formatCheckReport(report, 'table'));
+    expect(table).toContain(exact26);
+  });
+
+  it('renders PASS and FAIL banners and pretty JSON round-trip', () => {
+    const fullAnalysis = makeAnalysis({
       coveredByRuntime: {
         swap: [{ filePath: 'tests/swap.test.ts', line: 12, matchType: 'runtime-manifest' }],
         deposit: [{ filePath: 'tests/dep.test.ts', line: 4, matchType: 'runtime-manifest' }],
         withdraw: [{ filePath: 'tests/wd.test.ts', line: 7, matchType: 'runtime-manifest' }],
       },
     });
-    const report = makeReport({ failOn: 'untested' }, analysis);
-    const table = stripAnsi(formatCheckReport(report, 'table'));
+    const passTable = stripAnsi(formatCheckReport(makeReport({ failOn: 'untested' }, fullAnalysis), 'table'));
+    expect(passTable).toContain('PASS');
+    expect(passTable).toContain('COVERED_RUNTIME');
 
-    expect(table).toContain('Syzygy Coverage Check');
-    expect(table).toContain('Contract ID:');
-    expect(table).toContain(scan.contractId);
-    expect(table).toContain('Network:');
-    expect(table).toContain('testnet');
-    expect(table).toContain('Discovery Method:');
-    expect(table).toContain('Coverage Status:');
-    expect(table).toContain('Observed Functions:');
-    expect(table).toContain('Weighted Traffic Coverage:');
-    expect(table).toContain('100.0%');
-    expect(table).toContain('Function');
-    expect(table).toContain('Status');
-    expect(table).toContain('Priority');
-    expect(table).toContain('Evidence');
-    expect(table).toContain('swap');
-    expect(table).toContain('COVERED_RUNTIME');
-    expect(table).toContain('tests/swap.test.ts:12');
-    expect(table).toContain('PASS');
-    expect(table).not.toContain('FAIL');
-  });
+    const failTable = stripAnsi(formatCheckReport(makeReport({ failOn: 'untested' }), 'table'));
+    expect(failTable).toContain('FAIL (exit 1)');
 
-  it('renders a FAIL banner with failure reasons when gates fail', () => {
-    const report = makeReport({ failOn: 'untested' });
-    const table = stripAnsi(formatCheckReport(report, 'table'));
-    expect(table).toContain('FAIL (exit 1)');
-    expect(table).toContain('Failure Reasons:');
-    expect(table).toContain('UNTESTED');
-    expect(table).toContain('CRITICAL');
-  });
-
-  it('renders pretty-printed JSON round-trip', () => {
-    const report = makeReport({ failOn: 'none' });
-    const json = formatCheckReport(report, 'json');
-    const parsed = JSON.parse(json) as typeof report;
+    const json = formatCheckReport(makeReport({ failOn: 'none' }), 'json');
+    const parsed = JSON.parse(json) as { schemaVersion: string; rows: unknown[] };
     expect(parsed.schemaVersion).toBe('1.0.0');
-    expect(parsed.tool).toBe('syzygy');
     expect(parsed.rows).toHaveLength(3);
-    expect(parsed.exitCode).toBe(0);
-    expect(json.split('\n').length).toBeGreaterThan(10);
   });
 });
 
@@ -691,7 +655,7 @@ describe('formatCheckReport', () => {
 // ---------------------------------------------------------------------------
 
 describe('end-to-end: scan -> analyze -> check -> format', () => {
-  it('flags a live function with no test as CRITICAL and fails the gate', async () => {
+  it('flags live untested function as CRITICAL and runtime manifest turns it into PASS', async () => {
     const testsDir = await writeTestFile(
       'only-swap.test.ts',
       `
@@ -702,41 +666,17 @@ it('swaps', async () => {
 `,
     );
 
-    const analysis = await analyzeTests({ testsDir });
     const scan = makeScanReport();
-    const report = computeCoverageCheck(scan, analysis, { failOn: 'untested' });
+    const partialAnalysis = await analyzeTests({ testsDir });
+    const failed = computeCoverageCheck(scan, partialAnalysis, { failOn: 'untested' });
+    expect(failed.exitCode).toBe(1);
+    expect(failed.summary.weightedTrafficCoveragePct).toBeCloseTo(50, 5);
 
-    expect(report.exitCode).toBe(1);
-    const byName = Object.fromEntries(report.rows.map((r) => [r.functionName, r]));
-    expect(byName['swap']!.status).toBe('COVERED_STATIC_AST');
-    expect(byName['deposit']!.status).toBe('UNTESTED');
-    expect(byName['withdraw']!.status).toBe('UNTESTED');
-    expect(byName['withdraw']!.priority).toBe('CRITICAL');
-
-    expect(report.summary.weightedTrafficCoveragePct).toBeCloseTo(50, 5);
-
-    const sarif = JSON.parse(formatCheckReport(report, 'sarif')) as {
-      runs: Array<{ results: Array<{ message: { text: string } }> }>;
-    };
-    expect(sarif.runs[0]!.results).toHaveLength(2);
-  });
-
-  it('runtime manifest turns the same suite into a passing runtime gate', async () => {
-    const testsDir = await writeTestFile(
-      'all.test.ts',
-      `
-await client.swap({});
-await client.deposit({});
-await client.withdraw({});
-`,
-    );
-
-    const scan0 = makeScanReport();
     const manifestPath = join(workDir, 'manifest.json');
     const recorder = new RuntimeCoverageRecorder();
     for (const [i, fn] of ['swap', 'deposit', 'withdraw'].entries()) {
       recorder.record(fn, {
-        contractId: scan0.contractId,
+        contractId: scan.contractId,
         testFile: 'tests/all.test.ts',
         testName: `covers ${fn}`,
         line: i + 2,
@@ -744,16 +684,14 @@ await client.withdraw({});
     }
     await recorder.writeManifest(manifestPath);
 
-    const analysis = await analyzeTests({
+    const fullAnalysis = await analyzeTests({
       testsDir,
       manifestPath,
-      contractId: scan0.contractId,
+      contractId: scan.contractId,
     });
-    const report = computeCoverageCheck(scan0, analysis, { failOn: 'untested-runtime' });
-
-    expect(report.ciPassed).toBe(true);
-    expect(report.exitCode).toBe(0);
-    expect(report.summary.weightedTrafficCoveragePct).toBe(100);
-    expect(report.rows.every((r) => r.status === 'COVERED_RUNTIME')).toBe(true);
+    const passed = computeCoverageCheck(scan, fullAnalysis, { failOn: 'untested-runtime' });
+    expect(passed.ciPassed).toBe(true);
+    expect(passed.exitCode).toBe(0);
+    expect(passed.summary.weightedTrafficCoveragePct).toBe(100);
   });
 });

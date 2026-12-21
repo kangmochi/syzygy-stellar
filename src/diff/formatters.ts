@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import pc from 'picocolors';
 import type {
   CheckReport,
@@ -16,7 +17,7 @@ function statusColorize(status: TestMatchStatus): (s: string) => string {
     case 'UNTESTED':
       return pc.red;
     case 'UNKNOWN_DYNAMIC':
-      return pc.gray;
+      return pc.magenta;
   }
 }
 
@@ -36,12 +37,12 @@ function priorityColorize(priority: CoveragePriority): (s: string) => string {
 }
 
 function padEnd(s: string, len: number): string {
-  if (s.length >= len) return s.slice(0, Math.max(0, len - 1)) + '…';
+  if (s.length > len) return s.slice(0, Math.max(0, len - 1)) + '…';
   return s + ' '.repeat(len - s.length);
 }
 
 function padStart(s: string, len: number): string {
-  if (s.length >= len) return s.slice(0, len);
+  if (s.length > len) return s.slice(0, len);
   return ' '.repeat(len - s.length) + s;
 }
 
@@ -53,8 +54,16 @@ function visibleLength(s: string): number {
 
 function padEndVisible(s: string, len: number): string {
   const vis = visibleLength(s);
-  if (vis >= len) return s;
+  if (vis > len) {
+    // eslint-disable-next-line no-control-regex
+    const plain = s.replace(/\x1b\[[0-9;]*m/g, '');
+    return plain.slice(0, Math.max(0, len - 1)) + '…';
+  }
   return s + ' '.repeat(len - vis);
+}
+
+function fingerprintFor(parts: string[]): string {
+  return createHash('sha256').update(parts.join('|')).digest('hex').slice(0, 32);
 }
 
 export function formatScanReport(report: ScanReport, format: 'table' | 'json'): string {
@@ -124,7 +133,7 @@ export function formatScanReport(report: ScanReport, format: 'table' | 'json'): 
   }
 
   if (report.warnings.length > 0) {
-    lines.push(pc.bold(pc.yellow('  Warnings & Guardrails:')));
+    lines.push(pc.bold(pc.yellow('  Warnings:')));
     for (const w of report.warnings) {
       lines.push(`    ${pc.yellow('⚠')} ${w}`);
     }
@@ -163,6 +172,11 @@ function formatTable(report: CheckReport): string {
         : '0'
     }`,
   );
+  if (summary.unknownDynamicFunctions > 0) {
+    lines.push(
+      `    Unknown Dynamic:           ${pc.magenta(String(summary.unknownDynamicFunctions))}`,
+    );
+  }
   lines.push(`    Function Coverage:         ${summary.observedFunctionCoveragePct.toFixed(1)}%`);
   lines.push(
     `    Weighted Traffic Coverage: ${summary.weightedTrafficCoveragePct.toFixed(1)}%`,
@@ -170,7 +184,7 @@ function formatTable(report: CheckReport): string {
   lines.push(`    Total Observed Calls:      ${totalObservedCalls}`);
   if (report.dynamicCallWarnings.length > 0) {
     lines.push(
-      `    Dynamic Calls (skipped):   ${pc.yellow(String(report.dynamicCallWarnings.length))}`,
+      `    Dynamic Calls (unverified):${pc.yellow(` ${report.dynamicCallWarnings.length}`)}`,
     );
   }
   lines.push('');
@@ -188,6 +202,7 @@ function formatTable(report: CheckReport): string {
     );
 
     for (const row of report.rows) {
+      const fnLabel = row.inSpec ? row.functionName : `${row.functionName} [non-spec]`;
       const evidence =
         row.testReferences.length > 0
           ? row.testReferences
@@ -200,7 +215,7 @@ function formatTable(report: CheckReport): string {
             : pc.gray('—');
 
       const cells = [
-        padEnd(row.functionName, colWidths[0]),
+        padEnd(fnLabel, colWidths[0]),
         padStart(String(row.observedCalls), colWidths[1]),
         padStart(`${row.trafficSharePct.toFixed(1)}%`, colWidths[2]),
         padEndVisible(statusColorize(row.status)(row.status), colWidths[3]),
@@ -266,45 +281,169 @@ interface SarifResult {
   level: 'error' | 'warning' | 'note';
   message: { text: string };
   locations: unknown[];
+  partialFingerprints: Record<string, string>;
   properties: Record<string, unknown>;
 }
 
 function formatSarif(report: CheckReport): string {
-  const results: SarifResult[] = report.rows
-    .filter((row) => row.status === 'UNTESTED')
-    .map((row) => ({
-      ruleId: 'SYZYGY_UNTESTED_FUNCTION',
-      level:
-        row.priority === 'CRITICAL' || row.priority === 'HIGH' ? 'error' : 'warning',
+  const runtimeGateFailed = report.failReasons.some((r) =>
+    r.includes('lack runtime-confirmed coverage'),
+  );
+  const results: SarifResult[] = [];
+
+  for (const row of report.rows) {
+    if (row.status === 'UNTESTED') {
+      results.push({
+        ruleId: 'SYZYGY_UNTESTED_FUNCTION',
+        level: row.priority === 'CRITICAL' || row.priority === 'HIGH' ? 'error' : 'warning',
+        message: {
+          text:
+            `Function "${row.functionName}" has ${row.observedCalls} observed call(s) ` +
+            `(${row.trafficSharePct.toFixed(1)}% traffic share) but no test coverage. ` +
+            `Priority: ${row.priority}.`,
+        },
+        locations: [
+          {
+            physicalLocation: {
+              artifactLocation: {
+                uri: `soroban/${report.network}/${report.contractId}/${row.functionName}`,
+              },
+            },
+            logicalLocations: [{ name: row.functionName, kind: 'function' }],
+          },
+        ],
+        partialFingerprints: {
+          primaryLocationLineHash: fingerprintFor([
+            'SYZYGY_UNTESTED_FUNCTION',
+            report.network,
+            report.contractId,
+            row.functionName,
+          ]),
+        },
+        properties: {
+          contractId: report.contractId,
+          network: report.network,
+          observedCalls: row.observedCalls,
+          directCalls: row.directCalls,
+          subCalls: row.subCalls,
+          trafficSharePct: row.trafficSharePct,
+          priority: row.priority,
+          status: row.status,
+          inSpec: row.inSpec,
+          sampleTxs: row.sampleTxs,
+        },
+      });
+    } else if (row.status === 'UNKNOWN_DYNAMIC') {
+      results.push({
+        ruleId: 'SYZYGY_UNKNOWN_DYNAMIC_FUNCTION',
+        level: row.priority === 'CRITICAL' || row.priority === 'HIGH' ? 'error' : 'warning',
+        message: {
+          text:
+            `Function "${row.functionName}" (${row.observedCalls} call(s), ${row.trafficSharePct.toFixed(1)}% share) ` +
+            `could not be statically verified because dynamic call expressions were detected. Pass --manifest for runtime proof.`,
+        },
+        locations: [
+          {
+            physicalLocation: {
+              artifactLocation: {
+                uri: `soroban/${report.network}/${report.contractId}/${row.functionName}`,
+              },
+            },
+            logicalLocations: [{ name: row.functionName, kind: 'function' }],
+          },
+        ],
+        partialFingerprints: {
+          primaryLocationLineHash: fingerprintFor([
+            'SYZYGY_UNKNOWN_DYNAMIC_FUNCTION',
+            report.network,
+            report.contractId,
+            row.functionName,
+          ]),
+        },
+        properties: {
+          contractId: report.contractId,
+          network: report.network,
+          observedCalls: row.observedCalls,
+          trafficSharePct: row.trafficSharePct,
+          priority: row.priority,
+          status: row.status,
+          dynamicCallWarnings: report.dynamicCallWarnings,
+        },
+      });
+    } else if (row.status === 'COVERED_STATIC_AST' && runtimeGateFailed) {
+      const firstRef = row.testReferences[0];
+      results.push({
+        ruleId: 'SYZYGY_UNCONFIRMED_RUNTIME_FUNCTION',
+        level: 'error',
+        message: {
+          text:
+            `Function "${row.functionName}" (${row.observedCalls} call(s), ${row.trafficSharePct.toFixed(1)}% share) ` +
+            `only has heuristic static AST coverage and lacks runtime-confirmed proof required by --fail-on untested-runtime.`,
+        },
+        locations: [
+          {
+            physicalLocation: {
+              artifactLocation: {
+                uri:
+                  firstRef?.filePath ??
+                  `soroban/${report.network}/${report.contractId}/${row.functionName}`,
+              },
+              ...(firstRef !== undefined ? { region: { startLine: firstRef.line } } : {}),
+            },
+            logicalLocations: [{ name: row.functionName, kind: 'function' }],
+          },
+        ],
+        partialFingerprints: {
+          primaryLocationLineHash: fingerprintFor([
+            'SYZYGY_UNCONFIRMED_RUNTIME_FUNCTION',
+            report.network,
+            report.contractId,
+            row.functionName,
+          ]),
+        },
+        properties: {
+          contractId: report.contractId,
+          network: report.network,
+          observedCalls: row.observedCalls,
+          trafficSharePct: row.trafficSharePct,
+          status: row.status,
+        },
+      });
+    }
+  }
+
+  // Guarantee SARIF never emits zero results when the CI gate failed (e.g. empty scan or minCoveragePct)
+  if (!report.ciPassed && results.length === 0) {
+    results.push({
+      ruleId: 'SYZYGY_GATE_FAILURE',
+      level: 'error',
       message: {
-        text:
-          `Function "${row.functionName}" has ${row.observedCalls} observed call(s) ` +
-          `(${row.trafficSharePct.toFixed(1)}% traffic share) but no test coverage. ` +
-          `Priority: ${row.priority}.`,
+        text: report.failReasons.join(' | '),
       },
       locations: [
         {
           physicalLocation: {
             artifactLocation: {
-              uri: `soroban://${report.network}/${report.contractId}/${row.functionName}`,
+              uri: `soroban/${report.network}/${report.contractId}`,
             },
           },
-          logicalLocations: [{ name: row.functionName, kind: 'function' }],
         },
       ],
+      partialFingerprints: {
+        primaryLocationLineHash: fingerprintFor([
+          'SYZYGY_GATE_FAILURE',
+          report.network,
+          report.contractId,
+          ...report.failReasons,
+        ]),
+      },
       properties: {
         contractId: report.contractId,
         network: report.network,
-        observedCalls: row.observedCalls,
-        directCalls: row.directCalls,
-        subCalls: row.subCalls,
-        trafficSharePct: row.trafficSharePct,
-        priority: row.priority,
-        status: row.status,
-        inSpec: row.inSpec,
-        sampleTxs: row.sampleTxs,
+        failReasons: report.failReasons,
       },
-    }));
+    });
+  }
 
   const sarif = {
     $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
@@ -331,10 +470,55 @@ function formatSarif(report: CheckReport): string {
                 helpUri: 'https://github.com/kangmochi/syzygy-stellar#cli-usage',
                 defaultConfiguration: { level: 'warning' },
               },
+              {
+                id: 'SYZYGY_UNKNOWN_DYNAMIC_FUNCTION',
+                name: 'UnknownDynamicObservedFunction',
+                shortDescription: {
+                  text: 'Observed contract function could not be statically verified due to dynamic calls',
+                },
+                fullDescription: {
+                  text:
+                    'Dynamic invocation expressions prevented static verification; supply a runtime manifest via RuntimeCoverageRecorder.',
+                },
+                helpUri: 'https://github.com/kangmochi/syzygy-stellar#runtime-coverage-recorder-for-exact-ci-proof',
+                defaultConfiguration: { level: 'warning' },
+              },
+              {
+                id: 'SYZYGY_UNCONFIRMED_RUNTIME_FUNCTION',
+                name: 'UnconfirmedRuntimeCoverage',
+                shortDescription: {
+                  text: 'Observed contract function lacks runtime-confirmed coverage proof',
+                },
+                fullDescription: {
+                  text:
+                    'Only heuristic static AST references were found, but --fail-on untested-runtime requires a runtime coverage manifest.',
+                },
+                helpUri: 'https://github.com/kangmochi/syzygy-stellar#runtime-coverage-recorder-for-exact-ci-proof',
+                defaultConfiguration: { level: 'error' },
+              },
+              {
+                id: 'SYZYGY_GATE_FAILURE',
+                name: 'CoverageGateFailure',
+                shortDescription: {
+                  text: 'Syzygy CI coverage gate failed',
+                },
+                fullDescription: {
+                  text:
+                    'A Syzygy CI gate policy (such as empty-scan protection or minimum coverage threshold) failed.',
+                },
+                helpUri: 'https://github.com/kangmochi/syzygy-stellar#cli-usage',
+                defaultConfiguration: { level: 'error' },
+              },
             ],
           },
         },
         results,
+        properties: {
+          ciPassed: report.ciPassed,
+          exitCode: report.exitCode,
+          summary: report.summary,
+          failReasons: report.failReasons,
+        },
       },
     ],
   };

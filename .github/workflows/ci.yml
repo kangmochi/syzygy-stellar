@@ -11,6 +11,7 @@ jobs:
   verify:
     name: Typecheck, Build & Unit Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,12 +31,16 @@ jobs:
       - name: Build dist/
         run: npm run build
 
-      - name: Run offline Vitest suite
+      - name: Run offline Vitest suite (Module A + Module B)
         run: npm test
 
+      - name: Verify npm pack includes dist/
+        run: npm pack --dry-run | grep -q "dist/cli.js"
+
   live-mainnet-smoke:
-    name: Live Mainnet SARIF Check (Aquarius Router)
+    name: Live Mainnet Demo & SARIF Verification
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     needs: verify
     if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
     permissions:
@@ -54,19 +59,20 @@ jobs:
       - name: Install & Build
         run: npm ci && npm run build
 
-      - name: Run Syzygy live Mainnet demo
+      - name: Run live Mainnet demo (enforces partial FAIL + runtime-recorded PASS)
         run: node dist/cli.js demo --network mainnet --max-txs 15
 
-      - name: Generate live Mainnet SARIF report (Aquarius Router)
+      - name: Generate and validate SARIF 2.1.0 report against live Mainnet traffic
         run: |
           node dist/cli.js check CBQDHNBFBZYE4MKPWBSJOPIYLW4SFSXAXUTSXJN76GNKYVYPCKWC6QUK \
             --network mainnet \
             --tests examples/aquarius-full-tests \
-            --manifest examples/aquarius-full-tests/syzygy-manifest.json \
-            --fail-on none \
+            --manifest .syzygy-cache/demo-runtime-manifest.json \
+            --fail-on untested-runtime \
             --max-txs 15 \
             --format sarif \
             --output syzygy.sarif
+          node -e "const s = JSON.parse(require('fs').readFileSync('syzygy.sarif','utf8')); if (s.version !== '2.1.0' || !Array.isArray(s.runs) || s.runs.length !== 1) process.exit(1); console.log('SARIF 2.1.0 validated:', s.runs[0].results.length, 'finding(s)');"
 
       - name: Upload SARIF to GitHub Code Scanning
         if: always()

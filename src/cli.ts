@@ -10,6 +10,7 @@ import { scanContractTraffic } from './scanner/liveScanner.js';
 import { analyzeTests } from './analyzer/astScanner.js';
 import { computeCoverageCheck } from './diff/engine.js';
 import { formatCheckReport, formatScanReport } from './diff/formatters.js';
+import { executeAquariusFullDemoSuite } from './demo/aquariusSuite.js';
 
 const AQUARIUS_MAINNET_ROUTER = 'CBQDHNBFBZYE4MKPWBSJOPIYLW4SFSXAXUTSXJN76GNKYVYPCKWC6QUK';
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -31,8 +32,12 @@ function parseFormat(value: string): ReportFormat {
 
 function parsePositiveInt(value: string | undefined, flag: string): number | undefined {
   if (value === undefined) return undefined;
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isFinite(parsed) || parsed <= 0) {
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid ${flag} "${value}". Expected a positive integer.`);
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
     throw new Error(`Invalid ${flag} "${value}". Expected a positive integer.`);
   }
   return parsed;
@@ -40,7 +45,11 @@ function parsePositiveInt(value: string | undefined, flag: string): number | und
 
 function parseFloatPercent(value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
-  const parsed = Number.parseFloat(value);
+  const trimmed = value.trim();
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    throw new Error(`Invalid --min-coverage "${value}". Expected a number between 0 and 100.`);
+  }
+  const parsed = Number.parseFloat(trimmed);
   if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) {
     throw new Error(`Invalid --min-coverage "${value}". Expected a number between 0 and 100.`);
   }
@@ -158,6 +167,7 @@ program
   .option('--no-sub-calls', 'Disable diagnostic fn_call sub-contract call counting')
   .option('--fail-on <mode>', 'CI failure mode (none | untested | untested-runtime)', 'untested')
   .option('--min-coverage <pct>', 'Minimum observed function coverage percentage (0-100)')
+  .option('--allow-empty', 'Allow CI gate to pass when zero contract calls are observed', false)
   .option('-f, --format <format>', 'Output format (table | json | sarif)', 'table')
   .option('-o, --output <path>', 'Write output report to file')
   .action(
@@ -175,6 +185,7 @@ program
         subCalls: boolean;
         failOn: string;
         minCoverage?: string;
+        allowEmpty: boolean;
         format: string;
         output?: string;
       },
@@ -203,6 +214,7 @@ program
 
       const check = computeCoverageCheck(scan, analysis, {
         failOn,
+        allowEmpty: opts.allowEmpty,
         ...(minCoveragePct !== undefined ? { minCoveragePct } : {}),
       });
 
@@ -215,7 +227,7 @@ program
 
 program
   .command('demo')
-  .description('Run a live Stellar Mainnet showcase against Aquarius Router (partial FAIL vs full PASS)')
+  .description('Run a live Stellar Mainnet showcase against Aquarius Router (partial FAIL vs live-recorded runtime PASS)')
   .option('-n, --network <network>', 'Stellar network (mainnet | testnet)', 'mainnet')
   .option('--rpc <url>', 'Custom Soroban RPC endpoint URL')
   .option('--contract <contractId>', 'Target contract ID', AQUARIUS_MAINNET_ROUTER)
@@ -226,7 +238,11 @@ program
       const maxTransactions = parsePositiveInt(opts.maxTxs, '--max-txs') ?? 15;
       const partialDir = resolve(PACKAGE_ROOT, 'examples', 'aquarius-partial-tests');
       const fullDir = resolve(PACKAGE_ROOT, 'examples', 'aquarius-full-tests');
-      const fullManifest = resolve(fullDir, 'syzygy-manifest.json');
+      const runtimeManifestPath = resolve(
+        PACKAGE_ROOT,
+        '.syzygy-cache',
+        'demo-runtime-manifest.json',
+      );
 
       console.log('');
       console.log(pc.bold(pc.cyan('════════════════════════════════════════════════════════════════════════')));
@@ -274,16 +290,46 @@ program
 
       console.log(
         pc.bold(
-          pc.green('Step 3/3: Checking against examples/aquarius-full-tests + runtime manifest (expects CI PASS)'),
+          pc.green(
+            'Step 3/3: Executing Aquarius full test suite via RuntimeCoverageRecorder & enforcing --fail-on untested-runtime (expects CI PASS)',
+          ),
         ),
       );
+      const suiteResult = await executeAquariusFullDemoSuite(opts.contract, runtimeManifestPath);
+      console.log(
+        pc.green(
+          `  ✓ Executed ${suiteResult.testsPassed} test cases and generated fresh runtime manifest at ${suiteResult.manifestPath}`,
+        ),
+      );
+
       const fullAnalysis = await analyzeTests({
         testsDir: fullDir,
-        manifestPath: fullManifest,
+        manifestPath: suiteResult.manifestPath,
         contractId: opts.contract,
       });
-      const fullCheck = computeCoverageCheck(scan, fullAnalysis, { failOn: 'untested' });
+      const fullCheck = computeCoverageCheck(scan, fullAnalysis, {
+        failOn: 'untested-runtime',
+      });
       console.log(formatCheckReport(fullCheck, 'table'));
+
+      const partialExpectedFail = partialCheck.exitCode === 1;
+      const fullExpectedPass = fullCheck.exitCode === 0;
+      if (!partialExpectedFail || !fullExpectedPass) {
+        console.error(
+          pc.red(
+            `Demo assertion mismatch: partialCheck.exitCode=${partialCheck.exitCode} (expected 1), fullCheck.exitCode=${fullCheck.exitCode} (expected 0).`,
+          ),
+        );
+        process.exitCode = 1;
+      } else {
+        console.log(
+          pc.bold(
+            pc.green(
+              'Demo verified: partial suite blocked CI (exit 1) and live-recorded runtime suite passed --fail-on untested-runtime (exit 0).',
+            ),
+          ),
+        );
+      }
     },
   );
 

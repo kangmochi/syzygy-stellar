@@ -177,6 +177,7 @@ export type FailOnMode = 'none' | 'untested' | 'untested-runtime';
 export interface CheckOptions {
   failOn: FailOnMode;
   minCoveragePct?: number;
+  allowEmpty?: boolean;
 }
 
 export interface CheckSummary {

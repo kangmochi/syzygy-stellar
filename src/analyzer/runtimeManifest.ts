@@ -34,6 +34,12 @@ export class RuntimeCoverageRecorder {
     if (!options.testName || typeof options.testName !== 'string') {
       throw new Error('RuntimeCoverageRecorder.record: testName must be a non-empty string.');
     }
+    if (
+      options.line !== undefined &&
+      (!Number.isInteger(options.line) || options.line < 1)
+    ) {
+      throw new Error('RuntimeCoverageRecorder.record: line must be a positive integer.');
+    }
 
     const entry: RuntimeManifestEntry = {
       functionName,
@@ -62,10 +68,10 @@ export class RuntimeCoverageRecorder {
 }
 
 /**
- * Reads and validates a runtime coverage manifest, returning a map of
- * function name -> test references. When `contractId` is provided, entries
- * carrying a different (non-empty) contractId are filtered out; entries with
- * no contractId are always included.
+ * Reads and validates a runtime coverage manifest, returning a deduplicated
+ * map of function name -> test references. When `contractId` is provided,
+ * entries carrying a different (non-empty) contractId are filtered out;
+ * entries with no contractId are included.
  */
 export async function readRuntimeManifest(
   manifestPath: string,
@@ -89,7 +95,7 @@ export async function readRuntimeManifest(
     );
   }
 
-  if (typeof parsed !== 'object' || parsed === null) {
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new Error(`Runtime manifest at ${manifestPath} must be a JSON object.`);
   }
 
@@ -109,15 +115,23 @@ export async function readRuntimeManifest(
   const result: Record<string, TestReference[]> = {};
 
   for (const [index, entry] of manifest.entries.entries()) {
-    if (typeof entry !== 'object' || entry === null) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
       throw new Error(`Runtime manifest entry #${index} must be an object.`);
     }
     const e = entry as Partial<RuntimeManifestEntry>;
-    if (typeof e.functionName !== 'string' || e.functionName.length === 0) {
+    if (typeof e.functionName !== 'string' || e.functionName.trim().length === 0) {
       throw new Error(`Runtime manifest entry #${index} is missing a valid "functionName".`);
     }
-    if (typeof e.testFile !== 'string' || e.testFile.length === 0) {
+    if (typeof e.testFile !== 'string' || e.testFile.trim().length === 0) {
       throw new Error(`Runtime manifest entry #${index} (${e.functionName}) is missing a valid "testFile".`);
+    }
+    if (
+      e.line !== undefined &&
+      (typeof e.line !== 'number' || !Number.isInteger(e.line) || e.line < 1)
+    ) {
+      throw new Error(
+        `Runtime manifest entry #${index} (${e.functionName}) has an invalid "line": expected a positive integer.`,
+      );
     }
 
     if (
@@ -131,13 +145,22 @@ export async function readRuntimeManifest(
 
     const ref: TestReference = {
       filePath: e.testFile,
-      line: typeof e.line === 'number' && e.line > 0 ? e.line : 1,
+      line: e.line ?? 1,
       matchType: 'runtime-manifest',
     };
     const snippet = typeof e.testName === 'string' ? e.testName : undefined;
     if (snippet !== undefined) ref.snippet = snippet;
 
-    (result[e.functionName] ??= []).push(ref);
+    const list = (result[e.functionName] ??= []);
+    const duplicate = list.some(
+      (existing) =>
+        existing.filePath === ref.filePath &&
+        existing.line === ref.line &&
+        existing.snippet === ref.snippet,
+    );
+    if (!duplicate) {
+      list.push(ref);
+    }
   }
 
   return result;

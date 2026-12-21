@@ -1,27 +1,36 @@
 /**
  * Example comprehensive TypeScript test suite for Aquarius Router.
- * Covers live Mainnet swap/liquidity entrypoints and pairs with syzygy-manifest.json
- * for runtime-confirmed CI gating.
+ * Covers active Mainnet entrypoints (swap, swap_chained, swap_chained_strict_receive,
+ * swap_strict_receive, swap_split, deposit, withdraw, claim, fill_liquidity,
+ * get_pools, estimate_swap) and dynamically emits a runtime coverage manifest
+ * via `RuntimeCoverageRecorder` during execution.
  */
+import {
+  createLocalAquariusStub,
+  executeAquariusFullDemoSuite,
+} from '../../src/demo/aquariusSuite.js';
 
-interface AquariusRouterClient {
-  swap(args: Record<string, unknown>): Promise<bigint>;
-  swap_chained(args: Record<string, unknown>): Promise<bigint>;
-  swap_chained_strict_receive(args: Record<string, unknown>): Promise<bigint>;
-  swap_strict_receive(args: Record<string, unknown>): Promise<bigint>;
-  deposit(args: Record<string, unknown>): Promise<void>;
-  withdraw(args: Record<string, unknown>): Promise<void>;
-  get_pools(): Promise<unknown>;
-  estimate_swap(args: Record<string, unknown>): Promise<bigint>;
-}
+export const AQUARIUS_ROUTER_ID =
+  'CBQDHNBFBZYE4MKPWBSJOPIYLW4SFSXAXUTSXJN76GNKYVYPCKWC6QUK';
 
-export async function runFullAquariusTests(routerClient: AquariusRouterClient): Promise<void> {
+export async function runFullAquariusTests(
+  manifestOutputPath = '.syzygy-cache/demo-runtime-manifest.json',
+): Promise<{ testsPassed: number; manifestPath: string }> {
+  const routerClient = createLocalAquariusStub();
   await routerClient.swap({ amount: 1_000_000n });
-  await routerClient.swap_chained({ swaps_chain: [], in_amount: 1_000_000n });
-  await routerClient.swap_chained_strict_receive({ swaps_chain: [], out_amount: 500_000n });
+  await routerClient.swap_chained({ swaps_chain: ['XLM', 'USDC'], in_amount: 1_000_000n });
+  await routerClient.swap_chained_strict_receive({
+    swaps_chain: ['XLM', 'USDC'],
+    out_amount: 500_000n,
+  });
   await routerClient.swap_strict_receive({ out_amount: 500_000n });
+  await routerClient.swap_split({ parts: 2, in_amount: 1_000_000n });
   await routerClient.deposit({ desired_amounts: [100n, 100n] });
   await routerClient.withdraw({ share_amount: 50n });
+  await routerClient.claim({ user: 'GUSER' });
+  await routerClient.fill_liquidity({ desired_amounts: [250n, 250n] });
   await routerClient.get_pools();
-  await routerClient.estimate_swap({ amount: 1000n });
+  await routerClient.estimate_swap({ amount: 1_000n });
+
+  return executeAquariusFullDemoSuite(AQUARIUS_ROUTER_ID, manifestOutputPath);
 }
