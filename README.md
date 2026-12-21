@@ -1,5 +1,10 @@
 # Syzygy (`syzygy-stellar`)
 
+[![Syzygy CI](https://github.com/kangmochi/syzygy-stellar/actions/workflows/ci.yml/badge.svg)](https://github.com/kangmochi/syzygy-stellar/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Node >= 20](https://img.shields.io/badge/node-%3E%3D20.0.0-brightgreen.svg)](https://nodejs.org)
+[![TypeScript](https://img.shields.io/badge/TypeScript-strict%20ESM-3178C6.svg)](https://www.typescriptlang.org)
+
 > **Aligning Live Stellar Soroban Traffic, Deployed WASM Specs (`contractspecv0`), and Local TypeScript Test Suites for CI Coverage Gating.**
 
 *Pure TypeScript CLI & library (`0` lines of Rust, `0` API keys required).*
@@ -35,7 +40,7 @@ What `npm run demo` does live against **Aquarius Router** (`CBQDHNBFBZYE4MKPWBSJ
 2. Fetches the contract instance + WASM code ledger entries and extracts the embedded `contractspecv0` custom section (`78` functions, `9,848` bytes).
 3. Inspects live Mainnet events + transactions (`xdrFormat: "json"`, including `diagnosticEventsJson` `fn_call` sub-calls and `tx_fee_bump` envelopes).
 4. Checks live traffic against `examples/aquarius-partial-tests` (`--fail-on untested`) → **`FAIL (exit 1)`** (flags live untested traffic as `CRITICAL`).
-5. **Executes** the local Aquarius test suite via `RuntimeCoverageRecorder` to generate a fresh runtime manifest at `.syzygy-cache/demo-runtime-manifest.json`, then checks the exact same live traffic with **`--fail-on untested-runtime`** → **`PASS (exit 0)`** (`COVERED_RUNTIME`), asserting both outcomes and propagating a non-zero exit code if either assertion fails.
+5. **Executes** 14 local Aquarius test assertions via `RuntimeCoverageRecorder` to generate a fresh runtime manifest at `.syzygy-cache/demo-runtime-manifest.json`, then checks the exact same live traffic with **`--fail-on untested-runtime`** → **`PASS (exit 0)`** (`COVERED_RUNTIME`), asserting both outcomes and propagating a non-zero exit code if either assertion fails.
 
 ---
 
@@ -85,7 +90,7 @@ node dist/cli.js scan <CONTRACT_ID> --network mainnet --tx <TX_HASH_1>,<TX_HASH_
 
 ## Runtime Coverage Recorder (for Exact CI Proof)
 
-Static AST scanning (`typescript` Compiler API) works out of the box with zero test changes, ignores comments, dead branches (`if (false)`), skipped tests (`it.skip`/`describe.skip`), and Soroban SDK helpers (`simulate`/`signAndSend`), and flags dynamic calls (`client[fnName]()`, `invoke(variable)`) as `UNKNOWN_DYNAMIC` instead of guessing.
+Static AST scanning (`typescript` Compiler API) works out of the box with zero test changes, ignores comments, dead branches (`if (false)` / `while (0)`), skipped tests (`it.skip` / `it.skipIf(true)` / `describe.skip`), and transaction helpers (`tx.simulate()` / `tx.signAndSend()`), and flags dynamic calls (`client[fnName]()`, `invoke(variable)`) as `UNKNOWN_DYNAMIC` instead of guessing.
 
 For strict runtime-confirmed gating (`--fail-on untested-runtime`), record executed calls inside your Vitest/Jest suite:
 
@@ -113,7 +118,7 @@ await recorder.writeManifest('.syzygy/runtime-manifest.json');
 ```text
 src/
 ├── types.ts                     # Shared strict TypeScript contract
-├── rpc/client.ts                # Multi-endpoint Soroban JSON-RPC client (failover + 429 backoff)
+├── rpc/client.ts                # Multi-endpoint Soroban JSON-RPC client (failover, 429 backoff, secret redaction, 20 MB stream cap)
 ├── spec/extractor.ts            # Ledger-entry WASM fetch + contractspecv0 parser + in-memory cache
 ├── scanner/liveScanner.ts       # Event-anchored + pure --tx scanner with tx_fee_bump & fn_call sub-calls
 ├── analyzer/
@@ -139,7 +144,7 @@ src/
 ```bash
 npm run typecheck   # Strict TypeScript check (NodeNext + ESM)
 npm run build       # Compile dist/
-npm test            # Offline Vitest suite covering both Module A (RPC/Scanner) and Module B (Analyzer/Diff/SARIF)
+npm test            # 34 offline Vitest unit & security tests (Module A RPC/Scanner + Module B Analyzer/Diff/SARIF)
 npm run demo        # Live Stellar Mainnet demo (dynamic RuntimeCoverageRecorder + partial FAIL / full PASS)
 ```
 

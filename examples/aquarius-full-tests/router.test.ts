@@ -1,7 +1,8 @@
 /**
  * Example comprehensive TypeScript test suite for Aquarius Router.
- * Covers active Mainnet entrypoints (swap, swap_chained, swap_chained_strict_receive,
+ * Covers 14 active Mainnet entrypoints (swap, swap_chained, swap_chained_strict_receive,
  * swap_strict_receive, swap_split, deposit, withdraw, claim, fill_liquidity,
+ * config_pool_rewards, distribute_outstanding_reward, pool_gauge_schedule_reward,
  * get_pools, estimate_swap) and dynamically emits a runtime coverage manifest
  * via `RuntimeCoverageRecorder` during execution.
  */

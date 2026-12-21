@@ -203,7 +203,6 @@ export async function scanContractTraffic(
   }
 
   const suppliedTxHashes = normalizeTxHashes(options.txHashes);
-  const suppliedTxHashSet = new Set(suppliedTxHashes);
   const eventTxHashes = new Set<string>();
   const seenEventIds = new Set<string>();
   const observedEvents = new Map<string, EventAggregate>();
