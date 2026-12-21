@@ -1,0 +1,73 @@
+name: Syzygy CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: Typecheck, Build & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck (strict TypeScript)
+        run: npm run typecheck
+
+      - name: Build dist/
+        run: npm run build
+
+      - name: Run offline Vitest suite
+        run: npm test
+
+  live-mainnet-smoke:
+    name: Live Mainnet SARIF Check (Aquarius Router)
+    runs-on: ubuntu-latest
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install & Build
+        run: npm ci && npm run build
+
+      - name: Run Syzygy check against Aquarius full example suite (SARIF)
+        run: |
+          node dist/cli.js check CBQDHNBFBZYE4MKPWBSJOPIYLW4SFSXAXUTSXJN76GNKYVYPCKWC6QUK \
+            --network mainnet \
+            --tests examples/aquarius-full-tests \
+            --manifest examples/aquarius-full-tests/syzygy-manifest.json \
+            --fail-on untested \
+            --max-txs 15 \
+            --format sarif \
+            --output syzygy.sarif
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: syzygy.sarif

@@ -1,0 +1,9 @@
+node_modules/
+dist/
+coverage/
+.syzygy-cache/
+*.log
+*.sarif
+.env
+.env.*
+HANDOFF.md

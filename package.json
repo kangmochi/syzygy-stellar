@@ -1,0 +1,44 @@
+{
+  "name": "syzygy-stellar",
+  "version": "0.1.0",
+  "description": "Syzygy — Aligning Live Stellar Soroban Mainnet/Testnet Traffic, Deployed WASM Specs, and Local TypeScript Test Suites for CI Coverage Gating",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "syzygy": "dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "dev": "tsx src/cli.ts",
+    "demo": "tsx src/cli.ts demo --network mainnet"
+  },
+  "keywords": [
+    "stellar",
+    "soroban",
+    "coverage",
+    "testing",
+    "cli",
+    "ci",
+    "devtools",
+    "typescript"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@stellar/stellar-sdk": "^17.4.0",
+    "commander": "^12.1.0",
+    "picocolors": "^1.1.1",
+    "typescript": "^5.7.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "vitest": "^2.1.8"
+  }
+}
